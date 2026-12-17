@@ -1,0 +1,15 @@
+prefix=@prefix@
+exec_prefix=@exec_prefix@
+libdir=@libdir@
+includedir=@includedir@
+plugindir=${libdir}/libsigrok/drivers/1
+plugin_abi_major=1
+plugin_abi_minor=0
+
+Name: libsigrok-driver
+Description: Out-of-tree hardware driver plugin SDK for libsigrok
+URL: http://www.sigrok.org
+Requires: glib-2.0
+Version: @SR_PACKAGE_VERSION@
+Libs:
+Cflags: -I${includedir}

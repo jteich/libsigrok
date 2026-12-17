@@ -74,7 +74,8 @@ libsigrok_la_SOURCES = \
 	src/std.c \
 	src/sw_limits.c \
 	src/tcp.c \
-	src/plugin.c
+	src/plugin.c \
+	src/driver_sdk.c
 
 # Support code, shared among input and driver modules
 libsigrok_la_SOURCES += \
@@ -787,7 +788,8 @@ library_includedir = $(includedir)/libsigrok
 library_include_HEADERS = \
 	include/libsigrok/libsigrok.h \
 	include/libsigrok/proto.h \
-	include/libsigrok/driver-plugin.h
+	include/libsigrok/driver-plugin.h \
+	include/libsigrok/driver-sdk.h
 nodist_library_include_HEADERS = \
 	include/libsigrok/version.h
 noinst_HEADERS = src/libsigrok-internal.h
@@ -822,7 +824,7 @@ version-clean:
 CLEAN_EXTRA += version-clean
 
 pkgconfigdir = $(libdir)/pkgconfig
-pkgconfig_DATA = libsigrok.pc
+pkgconfig_DATA = libsigrok.pc libsigrok-driver.pc
 
 mimeappdir = $(datadir)/mime/packages
 mimeapp_DATA = contrib/vnd.sigrok.session.xml

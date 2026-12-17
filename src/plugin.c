@@ -87,22 +87,10 @@ struct sr_synthesized_caps {
 	GPtrArray *owned_u32s;
 };
 
-static const struct sr_host_api_header default_host_api = {
-	sizeof(struct sr_host_api_header),
-	SR_PLUGIN_ABI_MAJOR,
-	SR_PLUGIN_ABI_MINOR,
-};
-
 static int plugin_load_file_internal(struct sr_context *ctx,
 		const char *filepath, uint32_t flags, int prio,
 		struct sr_plugin_handle **handle_out);
 /** @endcond */
-
-/** @private */
-SR_PRIV const struct sr_host_api *sr_plugin_host_api_get(void)
-{
-	return (const struct sr_host_api *)&default_host_api;
-}
 
 static char *canonicalize_path(const char *path)
 {
