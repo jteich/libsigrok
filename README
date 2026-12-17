@@ -7,7 +7,8 @@ Free/Libre/Open-Source signal analysis software suite that supports various
 device types (such as logic analyzers, oscilloscopes, multimeters, and more).
 
 libsigrok is a shared library written in C which provides the basic API
-for talking to hardware and reading/writing the acquired data into various
+for talking to hardware (via both compiled-in drivers and runtime-loadable
+external driver plugins) and reading/writing the acquired data into various
 input/output file formats.
 
 
@@ -36,7 +37,7 @@ Requirements for the C library:
  - automake >= 1.11 (only needed when building from git)
  - libtool (only needed when building from git)
  - pkg-config >= 0.22
- - libglib >= 2.32.0
+ - libglib >= 2.32.0 (including gmodule-2.0)
  - zlib (optional, used for CRC32 calculation in STF input)
  - libzip >= 0.11
  - libtirpc (optional, used by VXI, fallback when glibc >= 2.26)
@@ -116,6 +117,30 @@ See INSTALL or the following wiki page for more (OS-specific) instructions:
 Please also check the following wiki page in case you encounter any issues:
 
  http://sigrok.org/wiki/Building#FAQ
+
+
+Hardware driver plugins
+-----------------------
+
+In addition to compiled-in drivers, libsigrok supports dynamically loaded,
+out-of-tree hardware driver plugins (.so / .dylib / .dll) built against the
+public plugin SDK (<libsigrok/driver-plugin.h>, <libsigrok/driver-sdk.h>,
+and the 'libsigrok-driver' pkg-config package).
+
+At startup, libsigrok discovers external driver plugins (and optional
+zero-dlopen .manifest sidecars) from:
+
+ - Programmatic search paths added via sr_plugin_add_search_path()
+ - Directories listed in $SIGROK_DRIVER_PATH
+ - User plugin directory: $XDG_DATA_HOME/libsigrok/drivers/1/
+ - System plugin directory: ${libdir}/libsigrok/drivers/1/
+
+Set SIGROK_NO_PLUGINS=1 in the environment to temporarily disable external
+plugin discovery for diagnostics.
+
+See README_PLUGIN.md for instructions on creating and building out-of-tree
+driver plugins, and PLUGIN_INTERNALS.md for an overview of the plugin
+loader, lazy proxy registry, and ABI architecture.
 
 
 Device-specific issues

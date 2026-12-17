@@ -838,7 +838,9 @@ mimeiconscalable_DATA = contrib/libsigrok.svg
 EXTRA_DIST = \
 	Doxyfile \
 	HACKING \
+	PLUGIN_INTERNALS.md \
 	README.devices \
+	README_PLUGIN.md \
 	bindings/cxx/ConfigKey_methods.cpp \
 	bindings/cxx/ConfigKey_methods.hpp \
 	bindings/cxx/ConfigKey_methods.i \

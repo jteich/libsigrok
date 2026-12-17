@@ -29,10 +29,36 @@ Contributions
 Adding a new hardware driver
 ----------------------------
 
-The simple, scripted way (recommended):
----------------------------------------
+Out-of-tree driver plugin (recommended for new devices):
+--------------------------------------------------------
 
-Use the 'new-driver' script from the sigrok-util repo:
+New hardware support should preferably be developed as an out-of-tree,
+runtime-loadable driver plugin (.so / .dylib / .dll) rather than adding
+another driver into the monolithic libsigrok source tree.
+
+Out-of-tree driver plugins:
+ - Build standalone in their own git repository against the installed
+   public SDK headers (<libsigrok/driver-plugin.h> and
+   <libsigrok/driver-sdk.h>) using pkg-config ('libsigrok-driver'), with
+   no dependency on private libsigrok-internal.h and no link-time
+   dependency on libsigrok.so.
+ - Can be iterated on, released, and distributed independently without
+   recompiling libsigrok or waiting on monolithic repository review queues.
+ - Work transparently with unmodified frontends (sigrok-cli, PulseView,
+   libsigrokcxx, and language bindings), and can override an existing
+   built-in driver of the same name during development or testing.
+
+See README_PLUGIN.md for a complete guide, minimal driver template,
+.manifest sidecar format, and CMake/compiler recipes, and see
+PLUGIN_INTERNALS.md for details on how the runtime plugin loader and
+host ABI vtable work internally.
+
+
+Legacy in-tree built-in drivers (scripted way):
+-----------------------------------------------
+
+When maintaining or adding a compiled-in driver directly inside this
+repository, you can use the 'new-driver' script from the sigrok-util repo:
 
  $ git clone git://sigrok.org/sigrok-util
  $ cd sigrok-util/source
@@ -54,18 +80,18 @@ adding the skeleton driver, and one or more additional patches that actually
 implement the respective driver code.
 
 
-The manual way:
----------------
+Legacy in-tree built-in drivers (manual way):
+---------------------------------------------
 
-This is a rough overview of what you need to do in order to add a new driver
-(using the Tondaj SL-814 device as example). It's basically what the
-'new-driver' script (see above) does for you:
+This is a rough overview of what you need to do in order to add a built-in
+in-tree driver manually (using the Tondaj SL-814 device as example). It's
+basically what the 'new-driver' script (see above) does for you:
 
  - Makefile.am: Add to src_libdrivers_la_SOURCES under the HW_TONDAJ_SL_814
    condition.
  - configure.ac: Add an SR_DRIVER() call.
- - src/drivers.c: Add a tondaj_sl_814_driver_info entry in two places.
- - src/hardware/tondaj-sl-814/ directory: Add api.c, protocol.c, protocol.h.
+ - src/hardware/tondaj-sl-814/ directory: Add api.c, protocol.c, protocol.h
+   (registering the driver via SR_REGISTER_DEV_DRIVER()).
 
 See existing drivers or the 'new-driver' output for the details.
 
