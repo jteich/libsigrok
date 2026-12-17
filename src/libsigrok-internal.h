@@ -1222,6 +1222,7 @@ struct sr_context {
 	GList *plugin_handles;
 	GList *plugin_slots;
 	GSList *plugin_search_paths;
+	GList *synthesized_caps;
 #ifdef HAVE_LIBUSB_1_0
 	libusb_context *libusb_ctx;
 #endif

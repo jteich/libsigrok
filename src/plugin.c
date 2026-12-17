@@ -57,6 +57,7 @@ struct sr_plugin_driver_slot {
 	char *author;
 	char *license;
 	uint32_t transport_flags;
+	uint32_t feature_flags;
 	uint32_t load_flags;
 	int prio;
 	gboolean is_lazy;
@@ -64,11 +65,26 @@ struct sr_plugin_driver_slot {
 	struct sr_plugin_handle *handle;
 	const struct sr_dev_driver *real_drv;
 	const struct sr_driver_capabilities *real_caps;
+	struct sr_driver_capabilities effective_caps;
+	gboolean have_effective_caps;
 	struct sr_dev_driver *shadowed_drv;
 	int shadowed_prio;
 	GArray *manifest_classes;
 	GArray *manifest_scan_opts;
-	GArray *manifest_usb_matches;
+	GArray *manifest_hw_matches;
+};
+
+struct sr_synthesized_caps {
+	const struct sr_dev_driver *driver;
+	struct sr_driver_capabilities caps;
+	gboolean populated_from_sdi;
+	GArray *device_classes;
+	GArray *scan_options;
+	GArray *device_options;
+	GArray *trigger_matches;
+	GArray *cg_caps;
+	GPtrArray *owned_strs;
+	GPtrArray *owned_u32s;
 };
 
 static const struct sr_host_api_header default_host_api = {
@@ -398,6 +414,9 @@ static gboolean driver_is_busy(const struct sr_dev_driver *drv)
 
 static void slot_free(struct sr_plugin_driver_slot *slot)
 {
+	guint i;
+	struct sr_hw_match *match;
+
 	if (!slot)
 		return;
 
@@ -413,10 +432,83 @@ static void slot_free(struct sr_plugin_driver_slot *slot)
 		g_array_free(slot->manifest_classes, TRUE);
 	if (slot->manifest_scan_opts)
 		g_array_free(slot->manifest_scan_opts, TRUE);
-	if (slot->manifest_usb_matches)
-		g_array_free(slot->manifest_usb_matches, TRUE);
+	if (slot->manifest_hw_matches) {
+		for (i = 0; i < slot->manifest_hw_matches->len; i++) {
+			match = &g_array_index(slot->manifest_hw_matches,
+					struct sr_hw_match, i);
+			g_free((char *)match->pattern);
+			g_free((char *)match->model_hint);
+		}
+		g_array_free(slot->manifest_hw_matches, TRUE);
+	}
 
 	g_free(slot);
+}
+
+static void synthesized_caps_free(struct sr_synthesized_caps *sc)
+{
+	guint i;
+
+	if (!sc)
+		return;
+
+	if (sc->device_classes)
+		g_array_free(sc->device_classes, TRUE);
+	if (sc->scan_options)
+		g_array_free(sc->scan_options, TRUE);
+	if (sc->device_options)
+		g_array_free(sc->device_options, TRUE);
+	if (sc->trigger_matches)
+		g_array_free(sc->trigger_matches, TRUE);
+	if (sc->cg_caps)
+		g_array_free(sc->cg_caps, TRUE);
+	if (sc->owned_strs)
+		g_ptr_array_free(sc->owned_strs, TRUE);
+	if (sc->owned_u32s) {
+		for (i = 0; i < sc->owned_u32s->len; i++)
+			g_array_free(g_ptr_array_index(sc->owned_u32s, i), TRUE);
+		g_ptr_array_free(sc->owned_u32s, TRUE);
+	}
+
+	g_free(sc);
+}
+
+static struct sr_synthesized_caps *find_synthesized_caps(
+		struct sr_context *ctx, const struct sr_dev_driver *driver)
+{
+	GList *l;
+	struct sr_synthesized_caps *sc;
+
+	if (!ctx || !driver)
+		return NULL;
+
+	for (l = ctx->synthesized_caps; l; l = l->next) {
+		sc = l->data;
+		if (sc && sc->driver == driver)
+			return sc;
+	}
+
+	return NULL;
+}
+
+static void remove_synthesized_caps_for_driver(struct sr_context *ctx,
+		const struct sr_dev_driver *driver)
+{
+	GList *l, *next;
+	struct sr_synthesized_caps *sc;
+
+	if (!ctx || !driver)
+		return;
+
+	for (l = ctx->synthesized_caps; l; l = next) {
+		next = l->next;
+		sc = l->data;
+		if (sc && sc->driver == driver) {
+			ctx->synthesized_caps = g_list_delete_link(
+					ctx->synthesized_caps, l);
+			synthesized_caps_free(sc);
+		}
+	}
 }
 
 static void slot_bind_real_driver(struct sr_plugin_driver_slot *slot,
@@ -499,6 +591,7 @@ static int register_slot_in_context(struct sr_context *ctx,
 	}
 
 	/* Clean up inactive state on the driver being shadowed. */
+	remove_synthesized_caps_for_driver(ctx, existing_drv);
 	if (!sr_plugin_driver_is_lazy(existing_drv) &&
 	    existing_drv->context && existing_drv->cleanup) {
 		existing_drv->cleanup(existing_drv);
@@ -643,6 +736,15 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 			g_free(canon_path);
 			return SR_ERR;
 		}
+		if (desc->capabilities && desc->capabilities[i] &&
+		    desc->capabilities[i]->struct_size < sizeof(uint32_t)) {
+			sr_err("Plugin '%s' driver[%zu] has invalid capabilities struct_size (%u).",
+			       filepath, i,
+			       desc->capabilities[i]->struct_size);
+			g_module_close(module);
+			g_free(canon_path);
+			return SR_ERR;
+		}
 	}
 
 	if (desc->module_onload) {
@@ -679,9 +781,7 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 			existing_slot = find_slot_by_drv(ctx, reg_drv);
 			if (existing_slot && existing_slot->is_lazy &&
 			    g_strcmp0(existing_slot->library_path, canon_path) == 0) {
-				if (flags & SR_PLUGIN_LOAD_NO_OVERRIDE) {
-					/* Upgrading its own lazy stub is not a collision. */
-				}
+				/* Upgrading its own lazy stub is not a collision. */
 				slot_bind_real_driver(existing_slot, handle,
 						real_drv, real_caps);
 				if (prio > existing_slot->prio)
@@ -811,6 +911,34 @@ static uint32_t parse_transport_tokens(char **tokens)
 		else if (g_ascii_strcasecmp(tok, "bt") == 0 ||
 			 g_ascii_strcasecmp(tok, "bluetooth") == 0)
 			flags |= SR_TRANSPORT_BT;
+	}
+
+	return flags;
+}
+
+static uint32_t parse_feature_tokens(char **tokens)
+{
+	uint32_t flags;
+	char **p, *tok;
+
+	flags = 0;
+	if (!tokens)
+		return 0;
+
+	for (p = tokens; *p; p++) {
+		tok = g_strstrip(*p);
+		if (g_ascii_strcasecmp(tok, "continuous") == 0)
+			flags |= SR_DRV_FEAT_CONTINUOUS;
+		else if (g_ascii_strcasecmp(tok, "frame-limit") == 0)
+			flags |= SR_DRV_FEAT_FRAME_LIMIT;
+		else if (g_ascii_strcasecmp(tok, "hw-trigger") == 0)
+			flags |= SR_DRV_FEAT_HW_TRIGGER;
+		else if (g_ascii_strcasecmp(tok, "sw-trigger") == 0)
+			flags |= SR_DRV_FEAT_SW_TRIGGER;
+		else if (g_ascii_strcasecmp(tok, "firmware-req") == 0)
+			flags |= SR_DRV_FEAT_FIRMWARE_REQ;
+		else if (g_ascii_strcasecmp(tok, "hotplug") == 0)
+			flags |= SR_DRV_FEAT_HOTPLUG;
 	}
 
 	return flags;
@@ -947,6 +1075,13 @@ static int register_manifest_file(struct sr_context *ctx,
 		g_strfreev(tokens);
 	}
 
+	tokens = g_key_file_get_string_list(kf, "Driver", "Features",
+			NULL, NULL);
+	if (tokens) {
+		slot->feature_flags = parse_feature_tokens(tokens);
+		g_strfreev(tokens);
+	}
+
 	tokens = g_key_file_get_string_list(kf, "Driver", "Classes",
 			NULL, NULL);
 	if (tokens) {
@@ -986,8 +1121,9 @@ static int register_manifest_file(struct sr_context *ctx,
 	tokens = g_key_file_get_string_list(kf, "Driver", "USBMatches",
 			NULL, NULL);
 	if (tokens) {
-		slot->manifest_usb_matches = g_array_new(FALSE, FALSE,
-				sizeof(struct sr_hw_match));
+		if (!slot->manifest_hw_matches)
+			slot->manifest_hw_matches = g_array_new(FALSE, FALSE,
+					sizeof(struct sr_hw_match));
 		for (p = tokens; *p; p++) {
 			tok = g_strstrip(*p);
 			colon = strchr(tok, ':');
@@ -1001,9 +1137,27 @@ static int register_manifest_file(struct sr_context *ctx,
 				match.type = SR_HW_MATCH_USB_VID_PID;
 				match.usb_vid = (uint16_t)vid;
 				match.usb_pid = (uint16_t)pid;
-				g_array_append_val(slot->manifest_usb_matches,
+				g_array_append_val(slot->manifest_hw_matches,
 						match);
 			}
+		}
+		g_strfreev(tokens);
+	}
+
+	tokens = g_key_file_get_string_list(kf, "Driver", "SCPIMatches",
+			NULL, NULL);
+	if (tokens) {
+		if (!slot->manifest_hw_matches)
+			slot->manifest_hw_matches = g_array_new(FALSE, FALSE,
+					sizeof(struct sr_hw_match));
+		for (p = tokens; *p; p++) {
+			tok = g_strstrip(*p);
+			if (!*tok)
+				continue;
+			memset(&match, 0, sizeof(match));
+			match.type = SR_HW_MATCH_SCPI_IDN;
+			match.pattern = g_strdup(tok);
+			g_array_append_val(slot->manifest_hw_matches, match);
 		}
 		g_strfreev(tokens);
 	}
@@ -1223,6 +1377,11 @@ SR_PRIV void sr_plugins_cleanup(struct sr_context *ctx)
 	g_list_free(ctx->plugin_slots);
 	ctx->plugin_slots = NULL;
 
+	for (l = ctx->synthesized_caps; l; l = l->next)
+		synthesized_caps_free(l->data);
+	g_list_free(ctx->synthesized_caps);
+	ctx->synthesized_caps = NULL;
+
 	g_slist_free_full(ctx->plugin_search_paths, g_free);
 	ctx->plugin_search_paths = NULL;
 }
@@ -1414,6 +1573,7 @@ SR_API int sr_plugin_unload(struct sr_context *ctx,
 			}
 		}
 
+		remove_synthesized_caps_for_driver(ctx, &slot->drv);
 		ctx->plugin_slots = g_list_remove(ctx->plugin_slots, slot);
 		slot_free(slot);
 	}
@@ -1661,4 +1821,697 @@ SR_API int sr_device_probe_with_driver(struct sr_context *ctx,
 	*devices_out = sr_driver_scan(driver, scan_options);
 
 	return SR_OK;
+}
+
+/*--- Capability & Hardware-Match Introspection -----------------------------*/
+
+static GArray *dup_gvar_u32_array(GVariant *gvar)
+{
+	const uint32_t *vals;
+	gsize len;
+	GArray *arr;
+
+	vals = g_variant_get_fixed_array(gvar, &len, sizeof(uint32_t));
+	arr = g_array_sized_new(FALSE, FALSE, sizeof(uint32_t), (guint)len);
+	if (vals && len > 0)
+		g_array_append_vals(arr, vals, (guint)len);
+
+	return arr;
+}
+
+static GArray *dup_gvar_i32_array(GVariant *gvar)
+{
+	const int32_t *vals;
+	gsize len;
+	GArray *arr;
+
+	vals = g_variant_get_fixed_array(gvar, &len, sizeof(int32_t));
+	arr = g_array_sized_new(FALSE, FALSE, sizeof(int32_t), (guint)len);
+	if (vals && len > 0)
+		g_array_append_vals(arr, vals, (guint)len);
+
+	return arr;
+}
+
+static void enrich_synthesized_from_sdi(const struct sr_dev_driver *driver,
+		struct sr_synthesized_caps *sc, struct sr_dev_inst *sdi)
+{
+	GVariant *gvar, *tm_gvar, *cg_gvar;
+	const uint32_t *opts;
+	gsize num_opts, i;
+	uint32_t opt, key;
+	GSList *l;
+	struct sr_channel_group *cg;
+	struct sr_cg_capability cg_cap;
+	char *cg_name;
+	GArray *cg_opts;
+
+	if (sc->device_options) {
+		g_array_free(sc->device_options, TRUE);
+		sc->device_options = NULL;
+	}
+	sc->caps.device_options = NULL;
+	sc->caps.device_options_len = 0;
+
+	if (sr_config_list(driver, sdi, NULL, SR_CONF_DEVICE_OPTIONS,
+			&gvar) == SR_OK) {
+		sc->device_options = dup_gvar_u32_array(gvar);
+		if (sc->device_options->len > 0) {
+			sc->caps.device_options =
+				(const uint32_t *)sc->device_options->data;
+			sc->caps.device_options_len = sc->device_options->len;
+		}
+
+		opts = g_variant_get_fixed_array(gvar, &num_opts,
+				sizeof(uint32_t));
+		for (i = 0; i < num_opts; i++) {
+			opt = opts[i];
+			key = opt & SR_CONF_MASK;
+			if (key == SR_CONF_CONTINUOUS) {
+				sc->caps.feature_flags |= SR_DRV_FEAT_CONTINUOUS;
+			} else if (key == SR_CONF_LIMIT_FRAMES) {
+				sc->caps.feature_flags |= SR_DRV_FEAT_FRAME_LIMIT;
+			} else if (key == SR_CONF_TRIGGER_MATCH) {
+				sc->caps.feature_flags |= SR_DRV_FEAT_HW_TRIGGER;
+				if ((opt & SR_CONF_LIST) && !sc->trigger_matches &&
+				    sr_config_list(driver, sdi, NULL,
+					SR_CONF_TRIGGER_MATCH, &tm_gvar) == SR_OK) {
+					sc->trigger_matches =
+						dup_gvar_i32_array(tm_gvar);
+					if (sc->trigger_matches->len > 0) {
+						sc->caps.trigger_matches =
+							(const int32_t *)
+							sc->trigger_matches->data;
+						sc->caps.trigger_matches_len =
+							sc->trigger_matches->len;
+					}
+					g_variant_unref(tm_gvar);
+				}
+			}
+		}
+		g_variant_unref(gvar);
+	}
+
+	if (sdi->channel_groups && !sc->cg_caps) {
+		sc->cg_caps = g_array_new(FALSE, TRUE,
+				sizeof(struct sr_cg_capability));
+		sc->owned_strs = g_ptr_array_new_with_free_func(g_free);
+		sc->owned_u32s = g_ptr_array_new();
+
+		for (l = sdi->channel_groups; l; l = l->next) {
+			cg = l->data;
+			if (!cg)
+				continue;
+
+			memset(&cg_cap, 0, sizeof(cg_cap));
+			cg_name = g_strdup(cg->name ? cg->name : "");
+			g_ptr_array_add(sc->owned_strs, cg_name);
+			cg_cap.name = cg_name;
+			cg_cap.max_channels = g_slist_length(cg->channels);
+			cg_cap.channel_type =
+				(cg->channels && cg->channels->data) ?
+				((struct sr_channel *)cg->channels->data)->type : 0;
+
+			if (sr_config_list(driver, sdi, cg,
+					SR_CONF_DEVICE_OPTIONS,
+					&cg_gvar) == SR_OK) {
+				cg_opts = dup_gvar_u32_array(cg_gvar);
+				g_ptr_array_add(sc->owned_u32s, cg_opts);
+				if (cg_opts->len > 0) {
+					cg_cap.cg_options =
+						(const uint32_t *)cg_opts->data;
+					cg_cap.cg_options_len = cg_opts->len;
+				}
+				g_variant_unref(cg_gvar);
+			}
+
+			g_array_append_val(sc->cg_caps, cg_cap);
+		}
+
+		if (sc->cg_caps->len > 0) {
+			sc->caps.channel_groups =
+				(const struct sr_cg_capability *)
+				sc->cg_caps->data;
+			sc->caps.channel_groups_len = sc->cg_caps->len;
+		}
+	}
+
+	sc->populated_from_sdi = TRUE;
+}
+
+static struct sr_synthesized_caps *build_or_update_synthesized_caps(
+		struct sr_context *ctx, const struct sr_dev_driver *driver,
+		struct sr_plugin_driver_slot *slot)
+{
+	struct sr_synthesized_caps *sc;
+	GVariant *gvar;
+	const uint32_t *opts;
+	gsize num_opts, i;
+	GSList *devs;
+
+	sc = find_synthesized_caps(ctx, driver);
+	if (!sc) {
+		sc = g_malloc0(sizeof(*sc));
+		sc->driver = driver;
+		sc->caps.struct_size = sizeof(struct sr_driver_capabilities);
+		sc->caps.driver_name = driver->name;
+		sc->caps.longname = driver->longname;
+
+		if (slot) {
+			sc->caps.plugin_path = slot->library_path;
+			sc->caps.driver_version = slot->version;
+			sc->caps.author = slot->author;
+			sc->caps.license = slot->license;
+			sc->caps.transport_flags = slot->transport_flags;
+			sc->caps.feature_flags = slot->feature_flags;
+			if (slot->manifest_hw_matches &&
+			    slot->manifest_hw_matches->len > 0) {
+				sc->caps.hw_matches =
+					(const struct sr_hw_match *)
+					slot->manifest_hw_matches->data;
+				sc->caps.hw_matches_len =
+					slot->manifest_hw_matches->len;
+			}
+		}
+
+		if (sr_config_list(driver, NULL, NULL, SR_CONF_DEVICE_OPTIONS,
+				&gvar) == SR_OK) {
+			sc->device_classes = dup_gvar_u32_array(gvar);
+			if (sc->device_classes->len > 0) {
+				sc->caps.device_classes =
+					(const uint32_t *)
+					sc->device_classes->data;
+				sc->caps.device_classes_len =
+					sc->device_classes->len;
+			}
+			g_variant_unref(gvar);
+		}
+
+		if (sr_config_list(driver, NULL, NULL, SR_CONF_SCAN_OPTIONS,
+				&gvar) == SR_OK) {
+			sc->scan_options = dup_gvar_u32_array(gvar);
+			if (sc->scan_options->len > 0) {
+				sc->caps.scan_options =
+					(const uint32_t *)
+					sc->scan_options->data;
+				sc->caps.scan_options_len =
+					sc->scan_options->len;
+			}
+			opts = g_variant_get_fixed_array(gvar, &num_opts,
+					sizeof(uint32_t));
+			for (i = 0; i < num_opts; i++) {
+				if ((opts[i] & SR_CONF_MASK) == SR_CONF_SERIALCOMM)
+					sc->caps.transport_flags |=
+						SR_TRANSPORT_SERIAL;
+				else if ((opts[i] & SR_CONF_MASK) == SR_CONF_MODBUSADDR)
+					sc->caps.transport_flags |=
+						SR_TRANSPORT_MODBUS;
+			}
+			g_variant_unref(gvar);
+		}
+
+		ctx->synthesized_caps = g_list_append(ctx->synthesized_caps,
+				sc);
+	}
+
+	if (!sc->populated_from_sdi && !sr_plugin_driver_is_lazy(driver) &&
+	    driver->context && driver->dev_list) {
+		devs = driver->dev_list(driver);
+		if (devs && devs->data)
+			enrich_synthesized_from_sdi(driver, sc, devs->data);
+	}
+
+	return sc;
+}
+
+/**
+ * Query capability metadata for a hardware driver.
+ *
+ * Returns a pointer to a capability descriptor owned by libsigrok (valid
+ * until the plugin is unloaded or sr_exit() is called).
+ *
+ * If @a driver is a loaded external plugin declaring struct
+ * sr_driver_capabilities, its descriptor is returned enriched with manifest
+ * defaults and plugin_path. If @a driver is a lazy manifest proxy, the plugin
+ * shared object is loaded on demand. For plugins without an explicit
+ * capability struct or compiled-in legacy drivers, capabilities are synthesized
+ * via config_list() and enriched once a scanned sr_dev_inst exists.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param driver Registered driver to query. Must not be NULL.
+ * @param[out] caps_out Output pointer receiving the capability descriptor.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid arguments or unknown driver.
+ * @retval other Negative error code if lazy plugin loading fails.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_driver_get_capabilities(struct sr_context *ctx,
+		const struct sr_dev_driver *driver,
+		const struct sr_driver_capabilities **caps_out)
+{
+	struct sr_plugin_driver_slot *slot;
+	struct sr_synthesized_caps *sc;
+	gboolean known;
+	guint i;
+	size_t copy_len;
+	int ret;
+
+	if (!ctx || !driver || !caps_out)
+		return SR_ERR_ARG;
+
+	*caps_out = NULL;
+
+	slot = find_slot_by_drv(ctx, driver);
+	known = (slot != NULL);
+	if (!known && ctx->drivers) {
+		for (i = 0; i < ctx->drivers->len; i++) {
+			if (g_ptr_array_index(ctx->drivers, i) == driver) {
+				known = TRUE;
+				break;
+			}
+		}
+	}
+	if (!known)
+		return SR_ERR_ARG;
+
+	if (sr_plugin_driver_is_lazy(driver)) {
+		ret = sr_plugin_driver_ensure_loaded(driver);
+		if (ret != SR_OK)
+			return ret;
+	}
+
+	if (slot && slot->real_caps) {
+		if (!slot->have_effective_caps) {
+			memset(&slot->effective_caps, 0,
+					sizeof(slot->effective_caps));
+			copy_len = MIN(sizeof(slot->effective_caps),
+					slot->real_caps->struct_size);
+			memcpy(&slot->effective_caps, slot->real_caps,
+					copy_len);
+			slot->effective_caps.struct_size =
+				sizeof(struct sr_driver_capabilities);
+			if (!slot->effective_caps.driver_name)
+				slot->effective_caps.driver_name =
+					slot->drv.name;
+			if (!slot->effective_caps.longname)
+				slot->effective_caps.longname =
+					slot->drv.longname;
+			slot->effective_caps.plugin_path = slot->library_path;
+			if (!slot->effective_caps.driver_version)
+				slot->effective_caps.driver_version =
+					slot->version;
+			if (!slot->effective_caps.author)
+				slot->effective_caps.author = slot->author;
+			if (!slot->effective_caps.license)
+				slot->effective_caps.license = slot->license;
+			if (!slot->effective_caps.transport_flags)
+				slot->effective_caps.transport_flags =
+					slot->transport_flags;
+			if (!slot->effective_caps.feature_flags)
+				slot->effective_caps.feature_flags =
+					slot->feature_flags;
+			if (!slot->effective_caps.hw_matches &&
+			    slot->manifest_hw_matches &&
+			    slot->manifest_hw_matches->len > 0) {
+				slot->effective_caps.hw_matches =
+					(const struct sr_hw_match *)
+					slot->manifest_hw_matches->data;
+				slot->effective_caps.hw_matches_len =
+					slot->manifest_hw_matches->len;
+			}
+			slot->have_effective_caps = TRUE;
+		}
+		*caps_out = &slot->effective_caps;
+		return SR_OK;
+	}
+
+	sc = build_or_update_synthesized_caps(ctx, driver, slot);
+	*caps_out = &sc->caps;
+
+	return SR_OK;
+}
+
+/**
+ * Query supported parameter domains for a driver or concrete device instance.
+ *
+ * Returns a GVariant dictionary (`"a{sv}"`) mapping option IDs (e.g.,
+ * `"samplerate"`, `"vdiv"`, `"pattern"` when @a sdi is provided, or
+ * `"device_classes"` and `"scan_options"` when @a sdi is NULL) to the
+ * corresponding GVariant returned by sr_config_list().
+ *
+ * @param driver Driver to query. Must not be NULL.
+ * @param sdi Optional device instance (NULL for pre-scan driver options).
+ * @param cg Optional channel group (must be NULL if sdi is NULL).
+ * @param[out] dict_out Output GVariant dictionary; caller must call
+ *             g_variant_unref() when done.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid arguments.
+ * @retval other Error code from sr_config_list().
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_driver_query_option_domains(const struct sr_dev_driver *driver,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg,
+		GVariant **dict_out)
+{
+	GVariantBuilder builder;
+	GVariant *gvar, *gvar_opts, *dom;
+	const uint32_t *opts;
+	const struct sr_key_info *kinfo;
+	gsize num_opts, i;
+	uint32_t key;
+	int ret;
+
+	if (!driver || !dict_out)
+		return SR_ERR_ARG;
+
+	*dict_out = NULL;
+
+	if ((sdi && sdi->driver != driver) || (cg && !sdi))
+		return SR_ERR_ARG;
+
+	g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
+
+	if (!sdi) {
+		if (sr_config_list(driver, NULL, NULL, SR_CONF_DEVICE_OPTIONS,
+				&gvar) == SR_OK && gvar) {
+			g_variant_builder_add(&builder, "{sv}",
+					"device_classes", gvar);
+			g_variant_unref(gvar);
+		}
+		if (sr_config_list(driver, NULL, NULL, SR_CONF_SCAN_OPTIONS,
+				&gvar) == SR_OK && gvar) {
+			g_variant_builder_add(&builder, "{sv}",
+					"scan_options", gvar);
+			g_variant_unref(gvar);
+		}
+	} else {
+		ret = sr_config_list(driver, sdi, cg, SR_CONF_DEVICE_OPTIONS,
+				&gvar_opts);
+		if (ret != SR_OK) {
+			g_variant_builder_clear(&builder);
+			return ret;
+		}
+		opts = g_variant_get_fixed_array(gvar_opts, &num_opts,
+				sizeof(uint32_t));
+		for (i = 0; i < num_opts; i++) {
+			if (!(opts[i] & SR_CONF_LIST))
+				continue;
+			key = opts[i] & SR_CONF_MASK;
+			kinfo = sr_key_info_get(SR_KEY_CONFIG, key);
+			if (!kinfo || !kinfo->id)
+				continue;
+			dom = NULL;
+			if (sr_config_list(driver, sdi, cg, key, &dom) == SR_OK &&
+			    dom) {
+				g_variant_builder_add(&builder, "{sv}",
+						kinfo->id, dom);
+				g_variant_unref(dom);
+			}
+		}
+		g_variant_unref(gvar_opts);
+	}
+
+	*dict_out = g_variant_ref_sink(g_variant_builder_end(&builder));
+
+	return SR_OK;
+}
+
+struct usb_match_key {
+	uint16_t vid;
+	uint16_t pid;
+};
+
+typedef gboolean (*sr_hw_match_pred)(const struct sr_hw_match *matches,
+		size_t n, const void *key_data);
+
+static gboolean hw_matches_has_usb(const struct sr_hw_match *matches, size_t n,
+		const void *key_data)
+{
+	const struct usb_match_key *uk;
+	size_t i;
+
+	uk = key_data;
+	if (!matches || n == 0 || !uk)
+		return FALSE;
+
+	for (i = 0; i < n; i++) {
+		if ((matches[i].type == SR_HW_MATCH_USB_VID_PID ||
+		     matches[i].type == SR_HW_MATCH_USB_SERIAL) &&
+		    matches[i].usb_vid == uk->vid &&
+		    matches[i].usb_pid == uk->pid)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static gboolean hw_matches_has_scpi_idn(const struct sr_hw_match *matches,
+		size_t n, const void *key_data)
+{
+	const char *idn_reply;
+	size_t i;
+	GRegex *re;
+	GError *err;
+	gboolean matched;
+
+	idn_reply = key_data;
+	if (!matches || n == 0 || !idn_reply || !*idn_reply)
+		return FALSE;
+
+	for (i = 0; i < n; i++) {
+		if (matches[i].type != SR_HW_MATCH_SCPI_IDN ||
+		    !matches[i].pattern || !*matches[i].pattern)
+			continue;
+
+		err = NULL;
+		re = g_regex_new(matches[i].pattern, G_REGEX_CASELESS, 0, &err);
+		if (!re) {
+			sr_warn("Invalid SCPI match pattern '%s': %s.",
+				matches[i].pattern,
+				err ? err->message : "unknown error");
+			if (err)
+				g_error_free(err);
+			continue;
+		}
+		matched = g_regex_match(re, idn_reply, 0, NULL);
+		g_regex_unref(re);
+		if (matched)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static gboolean slot_matches_pred(struct sr_plugin_driver_slot *slot,
+		sr_hw_match_pred pred, const void *key_data)
+{
+	if (slot->real_caps && slot->real_caps->hw_matches)
+		return pred(slot->real_caps->hw_matches,
+				slot->real_caps->hw_matches_len, key_data);
+
+	if (slot->manifest_hw_matches && slot->manifest_hw_matches->len > 0)
+		return pred(
+			(const struct sr_hw_match *)slot->manifest_hw_matches->data,
+			slot->manifest_hw_matches->len, key_data);
+
+	return FALSE;
+}
+
+static GSList *drivers_find_matching(struct sr_context *ctx,
+		sr_hw_match_pred pred, const void *key_data)
+{
+	GSList *matches;
+	guint i;
+	struct sr_dev_driver *drv;
+	struct sr_plugin_driver_slot *slot;
+
+	if (!ctx || !ctx->drivers)
+		return NULL;
+
+	matches = NULL;
+	for (i = 0; i < ctx->drivers->len; i++) {
+		drv = g_ptr_array_index(ctx->drivers, i);
+		slot = find_slot_by_drv(ctx, drv);
+		if (!slot)
+			continue;
+
+		if (slot->is_lazy) {
+			if (!slot->manifest_hw_matches ||
+			    !pred((const struct sr_hw_match *)
+				slot->manifest_hw_matches->data,
+				slot->manifest_hw_matches->len, key_data))
+				continue;
+
+			if (sr_plugin_driver_ensure_loaded(drv) != SR_OK)
+				continue;
+
+			if (slot->real_caps &&
+			    slot->real_caps->hw_matches_len > 0 &&
+			    !pred(slot->real_caps->hw_matches,
+				slot->real_caps->hw_matches_len, key_data))
+				continue;
+
+			matches = g_slist_append(matches, drv);
+		} else if (slot_matches_pred(slot, pred, key_data)) {
+			matches = g_slist_append(matches, drv);
+		}
+	}
+
+	return matches;
+}
+
+/**
+ * Find all drivers whose hardware match descriptors claim a USB VID:PID.
+ *
+ * Inspects manifest match metadata for lazy proxy drivers without calling
+ * dlopen() on non-matching plugins; only matching lazy plugins are loaded.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param vid USB Vendor ID (non-zero).
+ * @param pid USB Product ID (non-zero).
+ *
+ * @return Newly allocated GSList of matching struct sr_dev_driver * (caller
+ *         must free via g_slist_free(), not the driver structs), or NULL.
+ *
+ * @since 0.6.0
+ */
+SR_API GSList *sr_drivers_find_by_usb(struct sr_context *ctx,
+		uint16_t vid, uint16_t pid)
+{
+	struct usb_match_key uk;
+
+	if (!ctx || vid == 0 || pid == 0)
+		return NULL;
+
+	uk.vid = vid;
+	uk.pid = pid;
+
+	return drivers_find_matching(ctx, hw_matches_has_usb, &uk);
+}
+
+/**
+ * Find all drivers whose SCPI match descriptors match an `*IDN?` reply.
+ *
+ * Inspects manifest match metadata for lazy proxy drivers without calling
+ * dlopen() on non-matching plugins; only matching lazy plugins are loaded.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param idn_reply SCPI `*IDN?` identification string to match.
+ *
+ * @return Newly allocated GSList of matching struct sr_dev_driver * (caller
+ *         must free via g_slist_free(), not the driver structs), or NULL.
+ *
+ * @since 0.6.0
+ */
+SR_API GSList *sr_drivers_find_by_scpi_idn(struct sr_context *ctx,
+		const char *idn_reply)
+{
+	if (!ctx || !idn_reply || !*idn_reply)
+		return NULL;
+
+	return drivers_find_matching(ctx, hw_matches_has_scpi_idn, idn_reply);
+}
+
+/**
+ * Perform targeted auto-scan across currently attached USB devices.
+ *
+ * Enumerates attached USB VID:PID pairs once via libusb, looks up matching
+ * drivers via sr_drivers_find_by_usb(), initializes them if needed, and
+ * scans only those drivers.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param[out] devices_out Output GSList of discovered struct sr_dev_inst *
+ *             (caller frees the GSList node list via g_slist_free(), not items).
+ *
+ * @retval SR_OK Success (devices_out may be NULL if no hardware matched).
+ * @retval SR_ERR_ARG Invalid arguments.
+ * @retval SR_ERR_NA libusb is unavailable.
+ * @retval SR_ERR USB enumeration error.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_drivers_scan_usb(struct sr_context *ctx, GSList **devices_out)
+{
+#ifdef HAVE_LIBUSB_1_0
+	libusb_device **devlist;
+	struct libusb_device_descriptor des;
+	ssize_t cnt, i;
+	GArray *vid_pids;
+	uint32_t vp;
+	guint j;
+	gboolean seen;
+	GSList *matched, *drivers_to_scan, *devs, *l;
+	struct sr_dev_driver *drv;
+	uint16_t vid, pid;
+
+	if (!ctx || !devices_out)
+		return SR_ERR_ARG;
+
+	*devices_out = NULL;
+	if (!ctx->libusb_ctx)
+		return SR_ERR_NA;
+
+	cnt = libusb_get_device_list(ctx->libusb_ctx, &devlist);
+	if (cnt < 0) {
+		sr_err("Failed to retrieve USB device list: %s.",
+		       libusb_error_name((int)cnt));
+		return SR_ERR;
+	}
+
+	vid_pids = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+	for (i = 0; i < cnt; i++) {
+		if (libusb_get_device_descriptor(devlist[i], &des) != 0)
+			continue;
+		if (des.idVendor == 0 || des.idProduct == 0)
+			continue;
+		vp = ((uint32_t)des.idVendor << 16) | des.idProduct;
+		seen = FALSE;
+		for (j = 0; j < vid_pids->len; j++) {
+			if (g_array_index(vid_pids, uint32_t, j) == vp) {
+				seen = TRUE;
+				break;
+			}
+		}
+		if (!seen)
+			g_array_append_val(vid_pids, vp);
+	}
+	libusb_free_device_list(devlist, 1);
+
+	drivers_to_scan = NULL;
+	for (j = 0; j < vid_pids->len; j++) {
+		vp = g_array_index(vid_pids, uint32_t, j);
+		vid = (uint16_t)(vp >> 16);
+		pid = (uint16_t)(vp & 0xffff);
+		matched = sr_drivers_find_by_usb(ctx, vid, pid);
+		for (l = matched; l; l = l->next) {
+			if (!g_slist_find(drivers_to_scan, l->data))
+				drivers_to_scan = g_slist_append(
+						drivers_to_scan, l->data);
+		}
+		g_slist_free(matched);
+	}
+	g_array_free(vid_pids, TRUE);
+
+	for (l = drivers_to_scan; l; l = l->next) {
+		drv = l->data;
+		if (!drv->context && sr_driver_init(ctx, drv) != SR_OK)
+			continue;
+		devs = sr_driver_scan(drv, NULL);
+		*devices_out = g_slist_concat(*devices_out, devs);
+	}
+	g_slist_free(drivers_to_scan);
+
+	return SR_OK;
+#else
+	if (!ctx || !devices_out)
+		return SR_ERR_ARG;
+
+	*devices_out = NULL;
+	return SR_ERR_NA;
+#endif
 }

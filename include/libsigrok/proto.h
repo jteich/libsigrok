@@ -304,5 +304,18 @@ SR_API int sr_driver_resolve(struct sr_context *ctx,
 SR_API int sr_device_probe_with_driver(struct sr_context *ctx,
 		const char *driver_spec, GSList *scan_options,
 		GSList **devices_out);
+SR_API int sr_driver_get_capabilities(struct sr_context *ctx,
+		const struct sr_dev_driver *driver,
+		const struct sr_driver_capabilities **caps_out);
+SR_API int sr_driver_query_option_domains(const struct sr_dev_driver *driver,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg,
+		GVariant **dict_out);
+SR_API GSList *sr_drivers_find_by_usb(struct sr_context *ctx,
+		uint16_t vid, uint16_t pid);
+SR_API GSList *sr_drivers_find_by_scpi_idn(struct sr_context *ctx,
+		const char *idn_reply);
+SR_API int sr_drivers_scan_usb(struct sr_context *ctx,
+		GSList **devices_out);
 
 #endif
