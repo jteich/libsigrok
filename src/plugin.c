@@ -25,6 +25,21 @@
 #include <libsigrok/libsigrok.h>
 #include "libsigrok-internal.h"
 
+/**
+ * @file
+ *
+ * Runtime-loadable hardware driver plugin management and capability queries.
+ */
+
+/**
+ * @defgroup grp_plugins Driver plugins
+ *
+ * Runtime loading, discovery, resolution, and capability introspection for
+ * external hardware driver plugins.
+ *
+ * @{
+ */
+
 /** @cond PRIVATE */
 #define LOG_PREFIX "plugin"
 
@@ -1187,11 +1202,13 @@ static size_t scan_plugin_directory(struct sr_context *ctx,
 
 	manifests = NULL;
 	shlibs = NULL;
-	while ((entry = g_dir_read_name(dir)) != NULL) {
+	entry = g_dir_read_name(dir);
+	while (entry != NULL) {
 		if (g_str_has_suffix(entry, ".manifest"))
 			manifests = g_list_prepend(manifests, g_strdup(entry));
 		else if (is_shared_library_filename(entry))
 			shlibs = g_list_prepend(shlibs, g_strdup(entry));
+		entry = g_dir_read_name(dir);
 	}
 	g_dir_close(dir);
 
@@ -2503,3 +2520,5 @@ SR_API int sr_drivers_scan_usb(struct sr_context *ctx, GSList **devices_out)
 	return SR_ERR_NA;
 #endif
 }
+
+/** @} */

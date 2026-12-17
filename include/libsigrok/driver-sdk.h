@@ -120,7 +120,7 @@ struct feed_queue_analog;
  * Versioned host callback table passed to external driver plugins.
  *
  * Rules for ABI stability:
- *   - Never use conditional compilation (#ifdef) inside this struct.
+ *   - Never use conditional compilation (\#ifdef) inside this struct.
  *   - Append new function pointers ONLY at the end of the struct.
  *   - Increment SR_PLUGIN_ABI_MINOR when appending fields.
  *   - Never reorder or remove existing fields without incrementing

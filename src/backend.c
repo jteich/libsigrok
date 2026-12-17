@@ -293,21 +293,13 @@ static void print_resourcepaths(void)
 }
 
 /**
- * Sanity-check all libsigrok drivers.
- *
- * @param[in] ctx Pointer to a libsigrok context struct. Must not be NULL.
- *
- * @retval SR_OK All drivers are OK
- * @retval SR_ERR One or more drivers have issues.
- * @retval SR_ERR_ARG Invalid argument.
- */
-/**
  * Sanity-check a single hardware driver struct.
  *
- * @param driver The driver struct to check.
+ * @param[in] driver The driver struct to check. Must not be NULL.
  *
  * @retval SR_OK Driver struct is valid.
  * @retval SR_ERR Driver struct has one or more missing fields.
+ * @retval SR_ERR_ARG Invalid argument.
  *
  * @private
  */
@@ -385,6 +377,15 @@ SR_PRIV int sr_driver_sanity_check(const struct sr_dev_driver *driver)
 	return (errors == 0) ? SR_OK : SR_ERR;
 }
 
+/**
+ * Sanity-check all libsigrok drivers.
+ *
+ * @param[in] ctx Pointer to a libsigrok context struct. Must not be NULL.
+ *
+ * @retval SR_OK All drivers are OK.
+ * @retval SR_ERR One or more drivers have issues.
+ * @retval SR_ERR_ARG Invalid argument.
+ */
 static int sanity_check_all_drivers(const struct sr_context *ctx)
 {
 	int i, ret = SR_OK;
