@@ -1,0 +1,1664 @@
+/*
+ * This file is part of the libsigrok project.
+ *
+ * Copyright (C) 2026 libsigrok contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <config.h>
+#include <stdlib.h>
+#include <string.h>
+#include <glib.h>
+#include <gmodule.h>
+#include <libsigrok/libsigrok.h>
+#include "libsigrok-internal.h"
+
+/** @cond PRIVATE */
+#define LOG_PREFIX "plugin"
+
+enum sr_driver_prio {
+	SR_DRV_PRIO_BUILTIN  = 0,
+	SR_DRV_PRIO_SYSTEM   = 10,
+	SR_DRV_PRIO_USER     = 20,
+	SR_DRV_PRIO_ENV      = 30,
+	SR_DRV_PRIO_API_PATH = 40,
+	SR_DRV_PRIO_EXPLICIT = 50,
+};
+
+struct sr_plugin_handle {
+	struct sr_context *ctx;
+	GModule *module;
+	char *filepath;
+	const struct sr_plugin_descriptor *desc;
+	gboolean onload_called;
+	GList *slots;
+};
+
+struct sr_plugin_driver_slot {
+	struct sr_context *ctx;
+	struct sr_dev_driver drv;
+	char *owned_name;
+	char *owned_longname;
+	char *manifest_path;
+	char *library_path;
+	char *version;
+	char *author;
+	char *license;
+	uint32_t transport_flags;
+	uint32_t load_flags;
+	int prio;
+	gboolean is_lazy;
+	gboolean active_in_registry;
+	struct sr_plugin_handle *handle;
+	const struct sr_dev_driver *real_drv;
+	const struct sr_driver_capabilities *real_caps;
+	struct sr_dev_driver *shadowed_drv;
+	int shadowed_prio;
+	GArray *manifest_classes;
+	GArray *manifest_scan_opts;
+	GArray *manifest_usb_matches;
+};
+
+static const struct sr_host_api_header default_host_api = {
+	sizeof(struct sr_host_api_header),
+	SR_PLUGIN_ABI_MAJOR,
+	SR_PLUGIN_ABI_MINOR,
+};
+
+static int plugin_load_file_internal(struct sr_context *ctx,
+		const char *filepath, uint32_t flags, int prio,
+		struct sr_plugin_handle **handle_out);
+/** @endcond */
+
+/** @private */
+SR_PRIV const struct sr_host_api *sr_plugin_host_api_get(void)
+{
+	return (const struct sr_host_api *)&default_host_api;
+}
+
+static char *canonicalize_path(const char *path)
+{
+	char *resolved, *dup;
+
+	if (!path || !*path)
+		return NULL;
+
+#ifdef _WIN32
+	resolved = _fullpath(NULL, path, 0);
+#else
+	resolved = realpath(path, NULL);
+#endif
+	if (resolved) {
+		dup = g_strdup(resolved);
+		free(resolved);
+		return dup;
+	}
+
+	return g_strdup(path);
+}
+
+static gboolean plugins_disabled_by_env(void)
+{
+	const char *env;
+
+	env = g_getenv("SIGROK_NO_PLUGINS");
+	if (!env || !*env)
+		return FALSE;
+	if (g_strcmp0(env, "0") == 0 ||
+	    g_ascii_strcasecmp(env, "false") == 0 ||
+	    g_ascii_strcasecmp(env, "no") == 0)
+		return FALSE;
+
+	return TRUE;
+}
+
+static gboolean is_valid_driver_name(const char *name)
+{
+	const char *p;
+
+	if (!name || !*name)
+		return FALSE;
+
+	for (p = name; *p; p++) {
+		if (!((*p >= 'a' && *p <= 'z') ||
+		      (*p >= '0' && *p <= '9') ||
+		      *p == '-' || *p == '_'))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+static gboolean is_shared_library_filename(const char *filename)
+{
+	if (!filename || filename[0] == '.')
+		return FALSE;
+
+#if defined(_WIN32)
+	return g_str_has_suffix(filename, ".dll") ||
+	       g_str_has_suffix(filename, ".DLL");
+#elif defined(__APPLE__)
+	return g_str_has_suffix(filename, ".dylib") ||
+	       g_str_has_suffix(filename, ".so");
+#else
+	return g_str_has_suffix(filename, ".so");
+#endif
+}
+
+static gboolean is_explicit_path_spec(const char *spec)
+{
+	if (!spec || !*spec)
+		return FALSE;
+	if (strchr(spec, '/') || strchr(spec, '\\') || strchr(spec, '#'))
+		return TRUE;
+	if (is_shared_library_filename(spec))
+		return TRUE;
+
+	return g_file_test(spec, G_FILE_TEST_IS_REGULAR);
+}
+
+/*--- Lazy Manifest Proxy Thunks --------------------------------------------*/
+
+static struct sr_plugin_driver_slot *slot_from_lazy_driver(
+		const struct sr_dev_driver *driver)
+{
+	return (struct sr_plugin_driver_slot *)
+		((char *)driver - G_STRUCT_OFFSET(struct sr_plugin_driver_slot, drv));
+}
+
+static int lazy_driver_init(struct sr_dev_driver *di,
+		struct sr_context *sr_ctx)
+{
+	int ret;
+
+	ret = sr_plugin_driver_ensure_loaded(di);
+	if (ret != SR_OK)
+		return ret;
+
+	return di->init(di, sr_ctx);
+}
+
+static int lazy_driver_cleanup(const struct sr_dev_driver *di)
+{
+	/* Never dlopen() an unused lazy proxy during teardown. */
+	(void)di;
+
+	return SR_OK;
+}
+
+static GSList *lazy_driver_scan(struct sr_dev_driver *di, GSList *options)
+{
+	if (sr_plugin_driver_ensure_loaded(di) != SR_OK)
+		return NULL;
+
+	return di->scan(di, options);
+}
+
+static GSList *lazy_driver_dev_list(const struct sr_dev_driver *di)
+{
+	(void)di;
+
+	return NULL;
+}
+
+static int lazy_driver_dev_clear(const struct sr_dev_driver *di)
+{
+	(void)di;
+
+	return SR_OK;
+}
+
+static int lazy_driver_config_set(uint32_t key, GVariant *data,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg)
+{
+	(void)key;
+	(void)data;
+	(void)sdi;
+	(void)cg;
+
+	return SR_ERR_DEV_CLOSED;
+}
+
+static int lazy_driver_config_list(uint32_t key, GVariant **data,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg)
+{
+	(void)key;
+	(void)data;
+	(void)sdi;
+	(void)cg;
+
+	return SR_ERR_NA;
+}
+
+static int lazy_driver_dev_open(struct sr_dev_inst *sdi)
+{
+	(void)sdi;
+
+	return SR_ERR_BUG;
+}
+
+static int lazy_driver_dev_close(struct sr_dev_inst *sdi)
+{
+	(void)sdi;
+
+	return SR_ERR_BUG;
+}
+
+static int lazy_driver_acq_start(const struct sr_dev_inst *sdi)
+{
+	(void)sdi;
+
+	return SR_ERR_BUG;
+}
+
+static int lazy_driver_acq_stop(struct sr_dev_inst *sdi)
+{
+	(void)sdi;
+
+	return SR_ERR_BUG;
+}
+
+/** @private */
+SR_PRIV gboolean sr_plugin_driver_is_lazy(const struct sr_dev_driver *driver)
+{
+	return (driver && driver->init == lazy_driver_init);
+}
+
+/** @private */
+SR_PRIV int sr_plugin_lazy_config_list(const struct sr_dev_driver *driver,
+		uint32_t key, GVariant **data)
+{
+	struct sr_plugin_driver_slot *slot;
+
+	if (!sr_plugin_driver_is_lazy(driver) || !data)
+		return SR_ERR_ARG;
+
+	slot = slot_from_lazy_driver(driver);
+	if (key == SR_CONF_DEVICE_OPTIONS && slot->manifest_classes &&
+	    slot->manifest_classes->len > 0) {
+		*data = g_variant_new_fixed_array(G_VARIANT_TYPE_UINT32,
+				slot->manifest_classes->data,
+				slot->manifest_classes->len,
+				sizeof(uint32_t));
+		return SR_OK;
+	}
+	if (key == SR_CONF_SCAN_OPTIONS && slot->manifest_scan_opts) {
+		*data = g_variant_new_fixed_array(G_VARIANT_TYPE_UINT32,
+				slot->manifest_scan_opts->data,
+				slot->manifest_scan_opts->len,
+				sizeof(uint32_t));
+		return SR_OK;
+	}
+
+	return SR_ERR_NA;
+}
+
+/** @private */
+SR_PRIV int sr_plugin_driver_ensure_loaded(const struct sr_dev_driver *driver)
+{
+	struct sr_plugin_driver_slot *slot;
+	int ret;
+
+	if (!driver)
+		return SR_ERR_ARG;
+	if (!sr_plugin_driver_is_lazy(driver))
+		return SR_OK;
+
+	slot = slot_from_lazy_driver(driver);
+	sr_dbg("Lazy-loading plugin '%s' from %s.",
+	       slot->owned_name, slot->library_path);
+
+	ret = plugin_load_file_internal(slot->ctx, slot->library_path,
+			slot->load_flags, slot->prio, NULL);
+	if (ret != SR_OK)
+		return ret;
+
+	if (slot->is_lazy) {
+		sr_err("Library %s did not provide expected driver '%s'.",
+		       slot->library_path, slot->owned_name);
+		return SR_ERR;
+	}
+
+	return SR_OK;
+}
+
+/*--- Slot & Registry Management --------------------------------------------*/
+
+static struct sr_plugin_driver_slot *find_slot_by_drv(struct sr_context *ctx,
+		const struct sr_dev_driver *drv)
+{
+	GList *l;
+	struct sr_plugin_driver_slot *slot;
+
+	for (l = ctx->plugin_slots; l; l = l->next) {
+		slot = l->data;
+		if (&slot->drv == drv)
+			return slot;
+	}
+
+	return NULL;
+}
+
+static int find_registry_index_by_name(struct sr_context *ctx,
+		const char *name)
+{
+	guint i;
+	struct sr_dev_driver *drv;
+
+	if (!ctx || !ctx->drivers || !name)
+		return -1;
+
+	for (i = 0; i < ctx->drivers->len; i++) {
+		drv = g_ptr_array_index(ctx->drivers, i);
+		if (drv && drv->name && strcmp(drv->name, name) == 0)
+			return (int)i;
+	}
+
+	return -1;
+}
+
+static gboolean driver_is_busy(const struct sr_dev_driver *drv)
+{
+	GSList *devs, *l;
+	struct sr_dev_inst *sdi;
+
+	if (!drv || sr_plugin_driver_is_lazy(drv))
+		return FALSE;
+	if (!drv->context || !drv->dev_list)
+		return FALSE;
+
+	devs = drv->dev_list(drv);
+	for (l = devs; l; l = l->next) {
+		sdi = l->data;
+		if (!sdi)
+			continue;
+		if (sdi->session != NULL ||
+		    sdi->status == SR_ST_ACTIVE ||
+		    sdi->status == SR_ST_INITIALIZING ||
+		    sdi->status == SR_ST_STOPPING)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void slot_free(struct sr_plugin_driver_slot *slot)
+{
+	if (!slot)
+		return;
+
+	g_free(slot->owned_name);
+	g_free(slot->owned_longname);
+	g_free(slot->manifest_path);
+	g_free(slot->library_path);
+	g_free(slot->version);
+	g_free(slot->author);
+	g_free(slot->license);
+
+	if (slot->manifest_classes)
+		g_array_free(slot->manifest_classes, TRUE);
+	if (slot->manifest_scan_opts)
+		g_array_free(slot->manifest_scan_opts, TRUE);
+	if (slot->manifest_usb_matches)
+		g_array_free(slot->manifest_usb_matches, TRUE);
+
+	g_free(slot);
+}
+
+static void slot_bind_real_driver(struct sr_plugin_driver_slot *slot,
+		struct sr_plugin_handle *handle,
+		const struct sr_dev_driver *real_drv,
+		const struct sr_driver_capabilities *real_caps)
+{
+	g_free(slot->owned_longname);
+	slot->owned_longname = g_strdup(real_drv->longname);
+
+	slot->drv.longname = slot->owned_longname;
+	slot->drv.api_version = real_drv->api_version;
+	slot->drv.init = real_drv->init;
+	slot->drv.cleanup = real_drv->cleanup;
+	slot->drv.scan = real_drv->scan;
+	slot->drv.dev_list = real_drv->dev_list;
+	slot->drv.dev_clear = real_drv->dev_clear;
+	slot->drv.config_get = real_drv->config_get;
+	slot->drv.config_set = real_drv->config_set;
+	slot->drv.config_channel_set = real_drv->config_channel_set;
+	slot->drv.config_commit = real_drv->config_commit;
+	slot->drv.config_list = real_drv->config_list;
+	slot->drv.dev_open = real_drv->dev_open;
+	slot->drv.dev_close = real_drv->dev_close;
+	slot->drv.dev_acquisition_start = real_drv->dev_acquisition_start;
+	slot->drv.dev_acquisition_stop = real_drv->dev_acquisition_stop;
+
+	slot->handle = handle;
+	slot->real_drv = real_drv;
+	slot->real_caps = real_caps;
+	slot->is_lazy = FALSE;
+
+	if (!g_list_find(handle->slots, slot))
+		handle->slots = g_list_append(handle->slots, slot);
+}
+
+static int register_slot_in_context(struct sr_context *ctx,
+		struct sr_plugin_driver_slot *slot, uint32_t flags,
+		const char *origin_label, gboolean *registered_out)
+{
+	int idx, existing_prio;
+	struct sr_dev_driver *existing_drv;
+	struct sr_plugin_driver_slot *existing_slot;
+
+	if (registered_out)
+		*registered_out = FALSE;
+
+	idx = find_registry_index_by_name(ctx, slot->drv.name);
+	if (idx < 0) {
+		slot->active_in_registry = TRUE;
+		ctx->plugin_slots = g_list_append(ctx->plugin_slots, slot);
+		g_ptr_array_add(ctx->drivers, &slot->drv);
+		sr_drivers_rebuild_list(ctx);
+		if (registered_out)
+			*registered_out = TRUE;
+		return SR_OK;
+	}
+
+	existing_drv = g_ptr_array_index(ctx->drivers, (guint)idx);
+	existing_slot = find_slot_by_drv(ctx, existing_drv);
+	existing_prio = existing_slot ?
+		existing_slot->prio : SR_DRV_PRIO_BUILTIN;
+
+	if (flags & SR_PLUGIN_LOAD_NO_OVERRIDE) {
+		sr_err("Driver '%s' already exists and SR_PLUGIN_LOAD_NO_OVERRIDE was set.",
+		       slot->drv.name);
+		return SR_ERR;
+	}
+
+	if (slot->prio < SR_DRV_PRIO_EXPLICIT && slot->prio <= existing_prio) {
+		sr_dbg("Skipping lower/equal-precedence plugin driver '%s' from %s.",
+		       slot->drv.name, origin_label);
+		return SR_OK;
+	}
+
+	if (driver_is_busy(existing_drv)) {
+		sr_err("Cannot override driver '%s': device instance is currently active.",
+		       slot->drv.name);
+		return SR_ERR;
+	}
+
+	/* Clean up inactive state on the driver being shadowed. */
+	if (!sr_plugin_driver_is_lazy(existing_drv) &&
+	    existing_drv->context && existing_drv->cleanup) {
+		existing_drv->cleanup(existing_drv);
+		existing_drv->context = NULL;
+	}
+
+	if (existing_slot)
+		existing_slot->active_in_registry = FALSE;
+
+	slot->shadowed_drv = existing_drv;
+	slot->shadowed_prio = existing_prio;
+	slot->active_in_registry = TRUE;
+
+	ctx->plugin_slots = g_list_append(ctx->plugin_slots, slot);
+	g_ptr_array_index(ctx->drivers, (guint)idx) = &slot->drv;
+	sr_drivers_rebuild_list(ctx);
+
+	sr_info("Driver '%s' overridden by plugin %s.",
+		slot->drv.name, origin_label);
+	if (registered_out)
+		*registered_out = TRUE;
+
+	return SR_OK;
+}
+
+static struct sr_plugin_handle *find_loaded_handle_by_path(
+		struct sr_context *ctx, const char *canon_path)
+{
+	GList *l;
+	struct sr_plugin_handle *h;
+
+	for (l = ctx->plugin_handles; l; l = l->next) {
+		h = l->data;
+		if (g_strcmp0(h->filepath, canon_path) == 0)
+			return h;
+	}
+
+	return NULL;
+}
+
+static int plugin_load_file_internal(struct sr_context *ctx,
+		const char *filepath, uint32_t flags, int prio,
+		struct sr_plugin_handle **handle_out)
+{
+	char *canon_path;
+	struct sr_plugin_handle *existing_handle, *handle;
+	GModuleFlags mod_flags;
+	GModule *module;
+	gpointer sym;
+	sr_plugin_query_fn query_fn;
+	const struct sr_host_api *host_api;
+	const struct sr_plugin_descriptor *desc;
+	const struct sr_dev_driver *real_drv;
+	const struct sr_driver_capabilities *real_caps;
+	struct sr_plugin_driver_slot *slot, *existing_slot;
+	struct sr_dev_driver *reg_drv;
+	GList *l;
+	size_t i;
+	int idx, ret;
+	gboolean registered, any_registered;
+
+	if (!ctx || !filepath || !*filepath)
+		return SR_ERR_ARG;
+
+	if (!g_module_supported()) {
+		sr_err("Dynamic module loading is not supported on this platform.");
+		return SR_ERR_NA;
+	}
+
+	canon_path = canonicalize_path(filepath);
+	existing_handle = find_loaded_handle_by_path(ctx, canon_path);
+	if (existing_handle) {
+		if ((flags & SR_PLUGIN_LOAD_NO_OVERRIDE)) {
+			g_free(canon_path);
+			sr_err("Plugin %s is already loaded.", filepath);
+			return SR_ERR;
+		}
+		for (l = existing_handle->slots; l; l = l->next) {
+			slot = l->data;
+			if (prio > slot->prio)
+				slot->prio = prio;
+		}
+		g_free(canon_path);
+		if (handle_out)
+			*handle_out = existing_handle;
+		return SR_OK;
+	}
+
+	mod_flags = G_MODULE_BIND_LOCAL;
+	if (flags & SR_PLUGIN_LOAD_LAZY)
+		mod_flags |= G_MODULE_BIND_LAZY;
+
+	module = g_module_open(canon_path, mod_flags);
+	if (!module) {
+		sr_err("Failed to open plugin '%s': %s.",
+		       filepath, g_module_error());
+		g_free(canon_path);
+		return SR_ERR;
+	}
+
+	sym = NULL;
+	if (!g_module_symbol(module, SR_PLUGIN_ENTRY_SYMBOL, &sym) || !sym) {
+		sr_err("Plugin '%s' is missing entry symbol '%s'.",
+		       filepath, SR_PLUGIN_ENTRY_SYMBOL);
+		g_module_close(module);
+		g_free(canon_path);
+		return SR_ERR;
+	}
+
+	/* ISO C forbids direct object-to-function pointer cast; copy bytes. */
+	query_fn = NULL;
+	memcpy(&query_fn, &sym, sizeof(query_fn));
+
+	host_api = sr_plugin_host_api_get();
+	desc = query_fn(SR_PLUGIN_ABI_MAJOR, SR_PLUGIN_ABI_MINOR, host_api);
+	if (!desc) {
+		sr_err("Plugin '%s' rejected host ABI %u.%u.",
+		       filepath, SR_PLUGIN_ABI_MAJOR, SR_PLUGIN_ABI_MINOR);
+		g_module_close(module);
+		g_free(canon_path);
+		return SR_ERR;
+	}
+
+	if (desc->struct_size < sizeof(struct sr_plugin_descriptor) ||
+	    desc->abi_major != SR_PLUGIN_ABI_MAJOR ||
+	    !desc->drivers || desc->num_drivers == 0) {
+		sr_err("Plugin '%s' returned invalid descriptor (ABI %u.%u, size %u, drivers %zu).",
+		       filepath, desc->abi_major, desc->abi_minor,
+		       desc->struct_size, desc->num_drivers);
+		g_module_close(module);
+		g_free(canon_path);
+		return SR_ERR;
+	}
+
+	for (i = 0; i < desc->num_drivers; i++) {
+		real_drv = desc->drivers[i];
+		if (!real_drv || !is_valid_driver_name(real_drv->name) ||
+		    sr_driver_sanity_check(real_drv) != SR_OK) {
+			sr_err("Plugin '%s' driver[%zu] failed sanity check.",
+			       filepath, i);
+			g_module_close(module);
+			g_free(canon_path);
+			return SR_ERR;
+		}
+	}
+
+	if (desc->module_onload) {
+		ret = desc->module_onload(host_api);
+		if (ret != SR_OK) {
+			sr_err("Plugin '%s' module_onload() failed: %d.",
+			       filepath, ret);
+			g_module_close(module);
+			g_free(canon_path);
+			return ret;
+		}
+	}
+
+	handle = g_malloc0(sizeof(*handle));
+	handle->ctx = ctx;
+	handle->module = module;
+	handle->filepath = canon_path;
+	handle->desc = desc;
+	handle->onload_called = (desc->module_onload != NULL);
+
+	any_registered = FALSE;
+	for (i = 0; i < desc->num_drivers; i++) {
+		real_drv = desc->drivers[i];
+		real_caps = desc->capabilities ? desc->capabilities[i] : NULL;
+
+		/*
+		 * If a lazy manifest proxy is already registered for this exact
+		 * driver and library path, upgrade that slot in-place so all
+		 * previously returned sr_dev_driver pointers stay valid.
+		 */
+		idx = find_registry_index_by_name(ctx, real_drv->name);
+		if (idx >= 0) {
+			reg_drv = g_ptr_array_index(ctx->drivers, (guint)idx);
+			existing_slot = find_slot_by_drv(ctx, reg_drv);
+			if (existing_slot && existing_slot->is_lazy &&
+			    g_strcmp0(existing_slot->library_path, canon_path) == 0) {
+				if (flags & SR_PLUGIN_LOAD_NO_OVERRIDE) {
+					/* Upgrading its own lazy stub is not a collision. */
+				}
+				slot_bind_real_driver(existing_slot, handle,
+						real_drv, real_caps);
+				if (prio > existing_slot->prio)
+					existing_slot->prio = prio;
+				any_registered = TRUE;
+				continue;
+			}
+		}
+
+		slot = g_malloc0(sizeof(*slot));
+		slot->ctx = ctx;
+		slot->owned_name = g_strdup(real_drv->name);
+		slot->drv.name = slot->owned_name;
+		slot->library_path = g_strdup(canon_path);
+		slot->load_flags = flags;
+		slot->prio = prio;
+		slot_bind_real_driver(slot, handle, real_drv, real_caps);
+
+		registered = FALSE;
+		ret = register_slot_in_context(ctx, slot, flags,
+				canon_path, &registered);
+		if (ret != SR_OK) {
+			handle->slots = g_list_remove(handle->slots, slot);
+			slot_free(slot);
+			if (any_registered || handle->slots) {
+				ctx->plugin_handles = g_list_append(
+						ctx->plugin_handles, handle);
+				(void)sr_plugin_unload(ctx, handle);
+				return ret;
+			}
+			if (handle->onload_called && desc->module_onunload)
+				desc->module_onunload();
+			g_module_close(module);
+			g_free(handle->filepath);
+			g_free(handle);
+			return ret;
+		}
+		if (!registered) {
+			handle->slots = g_list_remove(handle->slots, slot);
+			slot_free(slot);
+		} else {
+			any_registered = TRUE;
+		}
+	}
+
+	if (!any_registered && !handle->slots) {
+		if (handle->onload_called && desc->module_onunload)
+			desc->module_onunload();
+		g_module_close(module);
+		g_free(handle->filepath);
+		g_free(handle);
+		if (handle_out)
+			*handle_out = NULL;
+		return SR_OK;
+	}
+
+	ctx->plugin_handles = g_list_append(ctx->plugin_handles, handle);
+	if (handle_out)
+		*handle_out = handle;
+
+	return SR_OK;
+}
+
+/*--- Manifest Parsing & Hybrid Directory Discovery -------------------------*/
+
+static uint32_t parse_device_class_token(const char *tok)
+{
+	static const struct {
+		const char *slug;
+		uint32_t key;
+	} map[] = {
+		{ "logic-analyzer",    SR_CONF_LOGIC_ANALYZER },
+		{ "oscilloscope",      SR_CONF_OSCILLOSCOPE },
+		{ "multimeter",        SR_CONF_MULTIMETER },
+		{ "demo",              SR_CONF_DEMO_DEV },
+		{ "sound-level-meter", SR_CONF_SOUNDLEVELMETER },
+		{ "thermometer",       SR_CONF_THERMOMETER },
+		{ "hygrometer",        SR_CONF_HYGROMETER },
+		{ "energy-meter",      SR_CONF_ENERGYMETER },
+		{ "demodulator",       SR_CONF_DEMODULATOR },
+		{ "power-supply",      SR_CONF_POWER_SUPPLY },
+		{ "lcr-meter",         SR_CONF_LCRMETER },
+		{ "electronic-load",   SR_CONF_ELECTRONIC_LOAD },
+		{ "scale",             SR_CONF_SCALE },
+		{ "signal-generator",  SR_CONF_SIGNAL_GENERATOR },
+		{ "power-meter",       SR_CONF_POWERMETER },
+		{ "multiplexer",       SR_CONF_MULTIPLEXER },
+		{ "delay-generator",   SR_CONF_DELAY_GENERATOR },
+		{ "frequency-counter", SR_CONF_FREQUENCY_COUNTER },
+	};
+	size_t i;
+
+	if (!tok || !*tok)
+		return 0;
+
+	for (i = 0; i < G_N_ELEMENTS(map); i++) {
+		if (g_ascii_strcasecmp(tok, map[i].slug) == 0)
+			return map[i].key;
+	}
+
+	return 0;
+}
+
+static uint32_t parse_transport_tokens(char **tokens)
+{
+	uint32_t flags;
+	char **p, *tok;
+
+	flags = 0;
+	if (!tokens)
+		return 0;
+
+	for (p = tokens; *p; p++) {
+		tok = g_strstrip(*p);
+		if (g_ascii_strcasecmp(tok, "serial") == 0)
+			flags |= SR_TRANSPORT_SERIAL;
+		else if (g_ascii_strcasecmp(tok, "usb") == 0)
+			flags |= SR_TRANSPORT_USB;
+		else if (g_ascii_strcasecmp(tok, "hid") == 0)
+			flags |= SR_TRANSPORT_HID;
+		else if (g_ascii_strcasecmp(tok, "scpi") == 0)
+			flags |= SR_TRANSPORT_SCPI;
+		else if (g_ascii_strcasecmp(tok, "tcp") == 0)
+			flags |= SR_TRANSPORT_TCP;
+		else if (g_ascii_strcasecmp(tok, "modbus") == 0)
+			flags |= SR_TRANSPORT_MODBUS;
+		else if (g_ascii_strcasecmp(tok, "bt") == 0 ||
+			 g_ascii_strcasecmp(tok, "bluetooth") == 0)
+			flags |= SR_TRANSPORT_BT;
+	}
+
+	return flags;
+}
+
+static int register_manifest_file(struct sr_context *ctx,
+		const char *dir_path, const char *manifest_path,
+		int prio, GHashTable *claimed_libs, gboolean *added_out)
+{
+	GKeyFile *kf;
+	GError *err;
+	char *name, *longname, *library, *raw_lib_path, *canon_lib_path;
+	char **tokens, **p, *tok, *colon;
+	int abi_major, existing_idx, ret;
+	struct sr_plugin_driver_slot *slot, *existing_slot;
+	struct sr_dev_driver *existing_drv;
+	const struct sr_key_info *kinfo;
+	uint32_t key_id;
+	unsigned long vid, pid;
+	struct sr_hw_match match;
+	gboolean registered;
+
+	if (added_out)
+		*added_out = FALSE;
+
+	kf = g_key_file_new();
+	err = NULL;
+	if (!g_key_file_load_from_file(kf, manifest_path, G_KEY_FILE_NONE, &err)) {
+		sr_warn("Failed to parse plugin manifest '%s': %s.",
+			manifest_path, err ? err->message : "unknown error");
+		if (err)
+			g_error_free(err);
+		g_key_file_free(kf);
+		return SR_ERR;
+	}
+
+	abi_major = g_key_file_get_integer(kf, "Driver", "ABIMajor", &err);
+	if (err || abi_major != SR_PLUGIN_ABI_MAJOR) {
+		sr_warn("Skipping manifest '%s': unsupported ABIMajor (%d).",
+			manifest_path, abi_major);
+		if (err)
+			g_error_free(err);
+		g_key_file_free(kf);
+		return SR_ERR;
+	}
+
+	name = g_key_file_get_string(kf, "Driver", "Name", NULL);
+	longname = g_key_file_get_string(kf, "Driver", "LongName", NULL);
+	library = g_key_file_get_string(kf, "Driver", "Library", NULL);
+
+	if (!is_valid_driver_name(name) || !longname || !*longname ||
+	    !library || !*library) {
+		sr_warn("Skipping manifest '%s': missing or invalid Name/LongName/Library.",
+			manifest_path);
+		g_free(name);
+		g_free(longname);
+		g_free(library);
+		g_key_file_free(kf);
+		return SR_ERR;
+	}
+
+	if (g_path_is_absolute(library))
+		raw_lib_path = g_strdup(library);
+	else
+		raw_lib_path = g_build_filename(dir_path, library, NULL);
+	g_free(library);
+
+	if (!g_file_test(raw_lib_path, G_FILE_TEST_IS_REGULAR)) {
+		sr_warn("Skipping manifest '%s': library '%s' not found.",
+			manifest_path, raw_lib_path);
+		g_free(name);
+		g_free(longname);
+		g_free(raw_lib_path);
+		g_key_file_free(kf);
+		return SR_ERR;
+	}
+
+	canon_lib_path = canonicalize_path(raw_lib_path);
+	g_free(raw_lib_path);
+
+	if (claimed_libs)
+		g_hash_table_insert(claimed_libs, g_strdup(canon_lib_path),
+				GINT_TO_POINTER(1));
+
+	existing_idx = find_registry_index_by_name(ctx, name);
+	if (existing_idx >= 0) {
+		existing_drv = g_ptr_array_index(ctx->drivers,
+				(guint)existing_idx);
+		existing_slot = find_slot_by_drv(ctx, existing_drv);
+		if (existing_slot &&
+		    g_strcmp0(existing_slot->library_path, canon_lib_path) == 0) {
+			if (prio > existing_slot->prio)
+				existing_slot->prio = prio;
+			g_free(name);
+			g_free(longname);
+			g_free(canon_lib_path);
+			g_key_file_free(kf);
+			return SR_OK;
+		}
+	}
+
+	slot = g_malloc0(sizeof(*slot));
+	slot->ctx = ctx;
+	slot->owned_name = name;
+	slot->owned_longname = longname;
+	slot->manifest_path = canonicalize_path(manifest_path);
+	slot->library_path = canon_lib_path;
+	slot->version = g_key_file_get_string(kf, "Driver", "Version", NULL);
+	slot->author = g_key_file_get_string(kf, "Driver", "Author", NULL);
+	slot->license = g_key_file_get_string(kf, "Driver", "License", NULL);
+	slot->prio = prio;
+	slot->is_lazy = TRUE;
+
+	/* Populate lazy proxy sr_dev_driver callbacks. */
+	slot->drv.name = slot->owned_name;
+	slot->drv.longname = slot->owned_longname;
+	slot->drv.api_version = 1;
+	slot->drv.init = lazy_driver_init;
+	slot->drv.cleanup = lazy_driver_cleanup;
+	slot->drv.scan = lazy_driver_scan;
+	slot->drv.dev_list = lazy_driver_dev_list;
+	slot->drv.dev_clear = lazy_driver_dev_clear;
+	slot->drv.config_set = lazy_driver_config_set;
+	slot->drv.config_list = lazy_driver_config_list;
+	slot->drv.dev_open = lazy_driver_dev_open;
+	slot->drv.dev_close = lazy_driver_dev_close;
+	slot->drv.dev_acquisition_start = lazy_driver_acq_start;
+	slot->drv.dev_acquisition_stop = lazy_driver_acq_stop;
+
+	tokens = g_key_file_get_string_list(kf, "Driver", "Transports",
+			NULL, NULL);
+	if (tokens) {
+		slot->transport_flags = parse_transport_tokens(tokens);
+		g_strfreev(tokens);
+	}
+
+	tokens = g_key_file_get_string_list(kf, "Driver", "Classes",
+			NULL, NULL);
+	if (tokens) {
+		slot->manifest_classes = g_array_new(FALSE, FALSE,
+				sizeof(uint32_t));
+		for (p = tokens; *p; p++) {
+			key_id = parse_device_class_token(g_strstrip(*p));
+			if (key_id != 0)
+				g_array_append_val(slot->manifest_classes,
+						key_id);
+		}
+		g_strfreev(tokens);
+	}
+
+	if (g_key_file_has_key(kf, "Driver", "ScanOptions", NULL)) {
+		slot->manifest_scan_opts = g_array_new(FALSE, FALSE,
+				sizeof(uint32_t));
+		tokens = g_key_file_get_string_list(kf, "Driver",
+				"ScanOptions", NULL, NULL);
+		if (tokens) {
+			for (p = tokens; *p; p++) {
+				tok = g_strstrip(*p);
+				if (!*tok)
+					continue;
+				kinfo = sr_key_info_name_get(SR_KEY_CONFIG, tok);
+				if (kinfo) {
+					key_id = kinfo->key;
+					g_array_append_val(
+						slot->manifest_scan_opts,
+						key_id);
+				}
+			}
+			g_strfreev(tokens);
+		}
+	}
+
+	tokens = g_key_file_get_string_list(kf, "Driver", "USBMatches",
+			NULL, NULL);
+	if (tokens) {
+		slot->manifest_usb_matches = g_array_new(FALSE, FALSE,
+				sizeof(struct sr_hw_match));
+		for (p = tokens; *p; p++) {
+			tok = g_strstrip(*p);
+			colon = strchr(tok, ':');
+			if (!colon)
+				continue;
+			vid = strtoul(tok, NULL, 16);
+			pid = strtoul(colon + 1, NULL, 16);
+			if (vid > 0 && vid <= 0xffff &&
+			    pid > 0 && pid <= 0xffff) {
+				memset(&match, 0, sizeof(match));
+				match.type = SR_HW_MATCH_USB_VID_PID;
+				match.usb_vid = (uint16_t)vid;
+				match.usb_pid = (uint16_t)pid;
+				g_array_append_val(slot->manifest_usb_matches,
+						match);
+			}
+		}
+		g_strfreev(tokens);
+	}
+
+	g_key_file_free(kf);
+
+	registered = FALSE;
+	ret = register_slot_in_context(ctx, slot, SR_PLUGIN_LOAD_DEFAULT,
+			manifest_path, &registered);
+	if (ret != SR_OK || !registered) {
+		slot_free(slot);
+		return ret;
+	}
+
+	if (added_out)
+		*added_out = TRUE;
+
+	return SR_OK;
+}
+
+static size_t scan_plugin_directory(struct sr_context *ctx,
+		const char *dir_path, int prio)
+{
+	GDir *dir;
+	const char *entry;
+	GList *manifests, *shlibs, *l;
+	GHashTable *claimed_libs;
+	char *full_path, *canon_lib;
+	struct sr_plugin_handle *handle;
+	gboolean added;
+	size_t count;
+
+	if (!dir_path || !g_file_test(dir_path, G_FILE_TEST_IS_DIR))
+		return 0;
+
+	dir = g_dir_open(dir_path, 0, NULL);
+	if (!dir)
+		return 0;
+
+	manifests = NULL;
+	shlibs = NULL;
+	while ((entry = g_dir_read_name(dir)) != NULL) {
+		if (g_str_has_suffix(entry, ".manifest"))
+			manifests = g_list_prepend(manifests, g_strdup(entry));
+		else if (is_shared_library_filename(entry))
+			shlibs = g_list_prepend(shlibs, g_strdup(entry));
+	}
+	g_dir_close(dir);
+
+	manifests = g_list_sort(manifests, (GCompareFunc)g_strcmp0);
+	shlibs = g_list_sort(shlibs, (GCompareFunc)g_strcmp0);
+
+	claimed_libs = g_hash_table_new_full(g_str_hash, g_str_equal,
+			g_free, NULL);
+	count = 0;
+
+	/* Tier 1: Register lazy proxies for every valid .manifest sidecar. */
+	for (l = manifests; l; l = l->next) {
+		full_path = g_build_filename(dir_path, (const char *)l->data,
+				NULL);
+		added = FALSE;
+		if (register_manifest_file(ctx, dir_path, full_path, prio,
+				claimed_libs, &added) == SR_OK && added)
+			count++;
+		g_free(full_path);
+	}
+
+	/* Tier 2: Eagerly load bare shared libraries that have no manifest. */
+	for (l = shlibs; l; l = l->next) {
+		full_path = g_build_filename(dir_path, (const char *)l->data,
+				NULL);
+		canon_lib = canonicalize_path(full_path);
+		if (!g_hash_table_contains(claimed_libs, canon_lib) &&
+		    !find_loaded_handle_by_path(ctx, canon_lib)) {
+			handle = NULL;
+			if (plugin_load_file_internal(ctx, canon_lib,
+					SR_PLUGIN_LOAD_DEFAULT, prio,
+					&handle) == SR_OK && handle)
+				count++;
+			else
+				sr_warn("Skipping non-plugin or invalid shared library '%s'.",
+					full_path);
+		}
+		g_free(canon_lib);
+		g_free(full_path);
+	}
+
+	g_hash_table_destroy(claimed_libs);
+	g_list_free_full(manifests, g_free);
+	g_list_free_full(shlibs, g_free);
+
+	return count;
+}
+
+static GSList *collect_search_paths_with_prio(struct sr_context *ctx,
+		GArray **prios_out)
+{
+	GSList *paths, *l;
+	GArray *prios;
+	const char *env;
+	char **parts, **p, *user_dir, *sys_dir;
+	const char *const *datadirs;
+	int prio;
+
+	paths = NULL;
+	prios = g_array_new(FALSE, FALSE, sizeof(int));
+
+	/* 1. Explicit programmatic search paths (highest directory priority). */
+	prio = SR_DRV_PRIO_API_PATH;
+	for (l = ctx->plugin_search_paths; l; l = l->next) {
+		paths = g_slist_append(paths, g_strdup((const char *)l->data));
+		g_array_append_val(prios, prio);
+	}
+
+	/* 2. $SIGROK_DRIVER_PATH environment variable. */
+	env = g_getenv("SIGROK_DRIVER_PATH");
+	if (env && *env) {
+		prio = SR_DRV_PRIO_ENV;
+		parts = g_strsplit(env, G_SEARCHPATH_SEPARATOR_S, 0);
+		for (p = parts; *p; p++) {
+			if (**p) {
+				paths = g_slist_append(paths, g_strdup(*p));
+				g_array_append_val(prios, prio);
+			}
+		}
+		g_strfreev(parts);
+	}
+
+	/* 3. User XDG plugin directory ($XDG_DATA_HOME/libsigrok/drivers/1). */
+	prio = SR_DRV_PRIO_USER;
+	user_dir = g_build_filename(g_get_user_data_dir(), "libsigrok",
+			"drivers", "1", NULL);
+	paths = g_slist_append(paths, user_dir);
+	g_array_append_val(prios, prio);
+
+	/* 4. System plugin directories (${libdir}/libsigrok/drivers/1). */
+	prio = SR_DRV_PRIO_SYSTEM;
+#ifdef SR_SYSTEM_DRIVER_DIR
+	paths = g_slist_append(paths, g_strdup(SR_SYSTEM_DRIVER_DIR));
+	g_array_append_val(prios, prio);
+#endif
+	datadirs = g_get_system_data_dirs();
+	while (datadirs && *datadirs) {
+		sys_dir = g_build_filename(*datadirs++, "libsigrok",
+				"drivers", "1", NULL);
+		paths = g_slist_append(paths, sys_dir);
+		g_array_append_val(prios, prio);
+	}
+
+	*prios_out = prios;
+
+	return paths;
+}
+
+/** @private */
+SR_PRIV void sr_plugins_init(struct sr_context *ctx)
+{
+	if (!ctx)
+		return;
+
+	if (plugins_disabled_by_env()) {
+		sr_dbg("External driver plugins disabled via SIGROK_NO_PLUGINS.");
+		return;
+	}
+
+	(void)sr_plugin_discover_all(ctx, NULL);
+}
+
+/** @private */
+SR_PRIV void sr_plugins_cleanup(struct sr_context *ctx)
+{
+	GList *l;
+	struct sr_plugin_driver_slot *slot;
+	struct sr_plugin_handle *handle;
+
+	if (!ctx)
+		return;
+
+	/*
+	 * Clean up any shadowed drivers that were initialized before being
+	 * overridden (active drivers were already cleaned up by
+	 * sr_hw_cleanup_all() prior to sr_plugins_cleanup()).
+	 */
+	for (l = ctx->plugin_slots; l; l = l->next) {
+		slot = l->data;
+		if (!slot->active_in_registry && !slot->is_lazy &&
+		    slot->drv.context && slot->drv.cleanup) {
+			slot->drv.cleanup(&slot->drv);
+			slot->drv.context = NULL;
+		}
+		if (slot->shadowed_drv &&
+		    !find_slot_by_drv(ctx, slot->shadowed_drv) &&
+		    slot->shadowed_drv->context &&
+		    slot->shadowed_drv->cleanup) {
+			slot->shadowed_drv->cleanup(slot->shadowed_drv);
+			slot->shadowed_drv->context = NULL;
+		}
+	}
+
+	/* Unload GModules in reverse load order after all driver cleanups. */
+	for (l = g_list_last(ctx->plugin_handles); l; l = l->prev) {
+		handle = l->data;
+		if (handle->onload_called && handle->desc &&
+		    handle->desc->module_onunload)
+			handle->desc->module_onunload();
+		if (handle->module)
+			g_module_close(handle->module);
+		g_list_free(handle->slots);
+		g_free(handle->filepath);
+		g_free(handle);
+	}
+	g_list_free(ctx->plugin_handles);
+	ctx->plugin_handles = NULL;
+
+	for (l = ctx->plugin_slots; l; l = l->next)
+		slot_free(l->data);
+	g_list_free(ctx->plugin_slots);
+	ctx->plugin_slots = NULL;
+
+	g_slist_free_full(ctx->plugin_search_paths, g_free);
+	ctx->plugin_search_paths = NULL;
+}
+
+/*--- Public Plugin API -----------------------------------------------------*/
+
+/**
+ * Add a directory to the context's external driver plugin search path.
+ *
+ * Directories added later via this call are prepended so they take precedence
+ * over earlier programmatic paths, $SIGROK_DRIVER_PATH, user/system paths,
+ * and compiled-in drivers when sr_plugin_discover_all() or sr_driver_resolve()
+ * runs.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param dir_path Directory path to add. Must not be NULL or empty.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid arguments.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_plugin_add_search_path(struct sr_context *ctx,
+		const char *dir_path)
+{
+	GSList *l;
+
+	if (!ctx || !dir_path || !*dir_path)
+		return SR_ERR_ARG;
+
+	for (l = ctx->plugin_search_paths; l; l = l->next) {
+		if (g_strcmp0((const char *)l->data, dir_path) == 0)
+			return SR_OK;
+	}
+
+	ctx->plugin_search_paths = g_slist_prepend(ctx->plugin_search_paths,
+			g_strdup(dir_path));
+
+	return SR_OK;
+}
+
+/**
+ * Discover and register external driver plugins across all search paths.
+ *
+ * Uses the 3-tier hybrid model:
+ *  - `.manifest` sidecars register zero-dlopen lazy proxy drivers.
+ *  - Bare shared libraries without a manifest are eagerly loaded.
+ *
+ * If SIGROK_NO_PLUGINS is set (to a non-zero / non-false value), discovery
+ * is skipped and 0 plugins are loaded.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param[out] num_loaded Optional count of newly registered plugins/proxies.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid context.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_plugin_discover_all(struct sr_context *ctx, size_t *num_loaded)
+{
+	GSList *paths, *l;
+	GArray *prios;
+	size_t total;
+	guint idx;
+	int prio;
+
+	if (!ctx)
+		return SR_ERR_ARG;
+
+	if (num_loaded)
+		*num_loaded = 0;
+
+	if (plugins_disabled_by_env())
+		return SR_OK;
+
+	prios = NULL;
+	paths = collect_search_paths_with_prio(ctx, &prios);
+	total = 0;
+	idx = 0;
+
+	for (l = paths; l; l = l->next, idx++) {
+		prio = g_array_index(prios, int, idx);
+		total += scan_plugin_directory(ctx, (const char *)l->data, prio);
+	}
+
+	g_array_free(prios, TRUE);
+	g_slist_free_full(paths, g_free);
+
+	if (num_loaded)
+		*num_loaded = total;
+
+	return SR_OK;
+}
+
+/**
+ * Dynamically load a specific external driver shared library by file path.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param filepath Path to the plugin `.so` / `.dylib` / `.dll`. Must not be NULL.
+ * @param flags Bitmask of enum sr_plugin_load_flags.
+ * @param[out] handle_out Optional output pointer receiving the plugin handle.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid arguments.
+ * @retval SR_ERR Failed to open, validate, or register the plugin.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_plugin_load_file(struct sr_context *ctx,
+		const char *filepath, uint32_t flags,
+		struct sr_plugin_handle **handle_out)
+{
+	if (!ctx || !filepath || !*filepath)
+		return SR_ERR_ARG;
+
+	return plugin_load_file_internal(ctx, filepath, flags,
+			SR_DRV_PRIO_EXPLICIT, handle_out);
+}
+
+/**
+ * Unload a previously loaded external driver plugin.
+ *
+ * Fails if any device instance owned by the plugin is currently open or
+ * attached to a session. If the plugin overrode a built-in or lower-priority
+ * driver, the shadowed driver is restored in the driver registry.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param handle Plugin handle returned by sr_plugin_load_file(). Must not be NULL.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid arguments or handle does not belong to ctx.
+ * @retval SR_ERR Plugin has active device instances and cannot be unloaded.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_plugin_unload(struct sr_context *ctx,
+		struct sr_plugin_handle *handle)
+{
+	GList *l, *m;
+	struct sr_plugin_driver_slot *slot, *other;
+	guint i;
+
+	if (!ctx || !handle || handle->ctx != ctx)
+		return SR_ERR_ARG;
+	if (!g_list_find(ctx->plugin_handles, handle))
+		return SR_ERR_ARG;
+
+	for (l = handle->slots; l; l = l->next) {
+		slot = l->data;
+		if (driver_is_busy(&slot->drv)) {
+			sr_err("Cannot unload plugin '%s': driver '%s' has active device(s).",
+			       handle->filepath, slot->drv.name);
+			return SR_ERR;
+		}
+	}
+
+	for (l = handle->slots; l; l = l->next) {
+		slot = l->data;
+		if (!slot->is_lazy && slot->drv.context && slot->drv.cleanup) {
+			slot->drv.cleanup(&slot->drv);
+			slot->drv.context = NULL;
+		}
+
+		if (slot->active_in_registry) {
+			for (i = 0; i < ctx->drivers->len; i++) {
+				if (g_ptr_array_index(ctx->drivers, i) == &slot->drv) {
+					if (slot->shadowed_drv) {
+						g_ptr_array_index(ctx->drivers, i) =
+							slot->shadowed_drv;
+						other = find_slot_by_drv(ctx,
+								slot->shadowed_drv);
+						if (other)
+							other->active_in_registry = TRUE;
+					} else {
+						g_ptr_array_remove_index(ctx->drivers, i);
+					}
+					break;
+				}
+			}
+		} else {
+			/* Relink any higher-priority slot that shadowed this slot. */
+			for (m = ctx->plugin_slots; m; m = m->next) {
+				other = m->data;
+				if (other->shadowed_drv == &slot->drv) {
+					other->shadowed_drv = slot->shadowed_drv;
+					other->shadowed_prio = slot->shadowed_prio;
+				}
+			}
+		}
+
+		ctx->plugin_slots = g_list_remove(ctx->plugin_slots, slot);
+		slot_free(slot);
+	}
+
+	sr_drivers_rebuild_list(ctx);
+
+	if (handle->onload_called && handle->desc &&
+	    handle->desc->module_onunload)
+		handle->desc->module_onunload();
+	if (handle->module)
+		g_module_close(handle->module);
+
+	ctx->plugin_handles = g_list_remove(ctx->plugin_handles, handle);
+	g_list_free(handle->slots);
+	g_free(handle->filepath);
+	g_free(handle);
+
+	return SR_OK;
+}
+
+static struct sr_dev_driver *find_and_load_in_search_paths(
+		struct sr_context *ctx, const char *driver_name,
+		uint32_t flags)
+{
+	static const char *const exts[] = {
+#if defined(_WIN32)
+		".dll",
+#elif defined(__APPLE__)
+		".dylib", ".so",
+#else
+		".so",
+#endif
+	};
+	GSList *paths, *l;
+	GArray *prios;
+	char *underscored, *manifest_file, *candidate;
+	guint idx;
+	size_t e;
+	int prio, reg_idx;
+	struct sr_dev_driver *drv;
+
+	if (plugins_disabled_by_env())
+		return NULL;
+
+	underscored = g_strdup(driver_name);
+	g_strcanon(underscored, "abcdefghijklmnopqrstuvwxyz0123456789", '_');
+
+	prios = NULL;
+	paths = collect_search_paths_with_prio(ctx, &prios);
+	drv = NULL;
+	idx = 0;
+
+	for (l = paths; l && !drv; l = l->next, idx++) {
+		prio = g_array_index(prios, int, idx);
+
+		manifest_file = g_strdup_printf("%s%s%s.manifest",
+				(const char *)l->data, G_DIR_SEPARATOR_S,
+				driver_name);
+		if (g_file_test(manifest_file, G_FILE_TEST_IS_REGULAR)) {
+			if (register_manifest_file(ctx, (const char *)l->data,
+					manifest_file, prio, NULL, NULL) == SR_OK) {
+				reg_idx = find_registry_index_by_name(ctx,
+						driver_name);
+				if (reg_idx >= 0) {
+					drv = g_ptr_array_index(ctx->drivers,
+							(guint)reg_idx);
+					g_free(manifest_file);
+					break;
+				}
+			}
+		}
+		g_free(manifest_file);
+
+		for (e = 0; e < G_N_ELEMENTS(exts) && !drv; e++) {
+			candidate = g_strdup_printf("%s%slibsr_drv_%s%s",
+					(const char *)l->data,
+					G_DIR_SEPARATOR_S, driver_name,
+					exts[e]);
+			if (!g_file_test(candidate, G_FILE_TEST_IS_REGULAR)) {
+				g_free(candidate);
+				candidate = g_strdup_printf("%s%slibsr_drv_%s%s",
+						(const char *)l->data,
+						G_DIR_SEPARATOR_S, underscored,
+						exts[e]);
+			}
+			if (!g_file_test(candidate, G_FILE_TEST_IS_REGULAR)) {
+				g_free(candidate);
+				candidate = g_strdup_printf("%s%s%s%s",
+						(const char *)l->data,
+						G_DIR_SEPARATOR_S, driver_name,
+						exts[e]);
+			}
+			if (g_file_test(candidate, G_FILE_TEST_IS_REGULAR)) {
+				if (plugin_load_file_internal(ctx, candidate,
+						flags, prio, NULL) == SR_OK) {
+					reg_idx = find_registry_index_by_name(
+							ctx, driver_name);
+					if (reg_idx >= 0)
+						drv = g_ptr_array_index(
+							ctx->drivers,
+							(guint)reg_idx);
+				}
+			}
+			g_free(candidate);
+		}
+	}
+
+	g_free(underscored);
+	g_array_free(prios, TRUE);
+	g_slist_free_full(paths, g_free);
+
+	return drv;
+}
+
+/**
+ * Resolve a hardware driver by registered name or dynamic plugin path.
+ *
+ * Accepts:
+ *  - A registered or discoverable driver name (e.g. `"link-mso19"`).
+ *  - A filesystem path to a plugin binary (e.g. `"./libsr_drv_mso19.so"`).
+ *  - A path with a subdriver selector (e.g. `"/path/to/bundle.so#sub-id"`).
+ *
+ * If the matched driver is a lazy manifest proxy, its underlying shared
+ * library is loaded and validated before returning.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param driver_spec Driver name or plugin file path. Must not be NULL.
+ * @param flags Bitmask of enum sr_plugin_load_flags.
+ * @param[out] driver_out Output pointer receiving the resolved sr_dev_driver.
+ *
+ * @retval SR_OK Success.
+ * @retval SR_ERR_ARG Invalid arguments or driver not found.
+ * @retval SR_ERR Plugin failed to load.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_driver_resolve(struct sr_context *ctx,
+		const char *driver_spec, uint32_t flags,
+		struct sr_dev_driver **driver_out)
+{
+	const char *hash;
+	char *path_part;
+	const char *sub_id;
+	struct sr_plugin_handle *handle;
+	struct sr_plugin_driver_slot *slot;
+	struct sr_dev_driver *drv;
+	GList *l;
+	int idx, ret;
+
+	if (!ctx || !driver_spec || !*driver_spec || !driver_out)
+		return SR_ERR_ARG;
+
+	*driver_out = NULL;
+
+	if (is_explicit_path_spec(driver_spec)) {
+		hash = strchr(driver_spec, '#');
+		if (hash) {
+			path_part = g_strndup(driver_spec,
+					(gsize)(hash - driver_spec));
+			sub_id = hash + 1;
+		} else {
+			path_part = g_strdup(driver_spec);
+			sub_id = NULL;
+		}
+
+		handle = NULL;
+		ret = sr_plugin_load_file(ctx, path_part, flags, &handle);
+		g_free(path_part);
+		if (ret != SR_OK || !handle)
+			return (ret != SR_OK) ? ret : SR_ERR;
+
+		for (l = handle->slots; l; l = l->next) {
+			slot = l->data;
+			if (!sub_id || !*sub_id ||
+			    strcmp(slot->drv.name, sub_id) == 0) {
+				*driver_out = &slot->drv;
+				return SR_OK;
+			}
+		}
+
+		sr_err("Plugin '%s' does not contain subdriver '%s'.",
+		       driver_spec, sub_id ? sub_id : "");
+		return SR_ERR_ARG;
+	}
+
+	idx = find_registry_index_by_name(ctx, driver_spec);
+	if (idx >= 0)
+		drv = g_ptr_array_index(ctx->drivers, (guint)idx);
+	else
+		drv = find_and_load_in_search_paths(ctx, driver_spec, flags);
+
+	if (!drv)
+		return SR_ERR_ARG;
+
+	if (sr_plugin_driver_is_lazy(drv)) {
+		ret = sr_plugin_driver_ensure_loaded(drv);
+		if (ret != SR_OK)
+			return ret;
+	}
+
+	*driver_out = drv;
+
+	return SR_OK;
+}
+
+/**
+ * Resolve, initialize (if needed), and scan for devices using a dynamically
+ * specified driver name or plugin file path.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ * @param driver_spec Driver name or plugin file path. Must not be NULL.
+ * @param scan_options Optional GSList of struct sr_config scan options.
+ * @param[out] devices_out Output GSList of discovered struct sr_dev_inst *
+ *             (caller frees the GSList node list via g_slist_free(), not items).
+ *
+ * @retval SR_OK Success (devices_out may be NULL if no hardware matched).
+ * @retval SR_ERR_ARG Invalid arguments or unknown driver.
+ * @retval other Negative error code on load or init failure.
+ *
+ * @since 0.6.0
+ */
+SR_API int sr_device_probe_with_driver(struct sr_context *ctx,
+		const char *driver_spec, GSList *scan_options,
+		GSList **devices_out)
+{
+	struct sr_dev_driver *driver;
+	int ret;
+
+	if (!ctx || !driver_spec || !devices_out)
+		return SR_ERR_ARG;
+
+	*devices_out = NULL;
+	driver = NULL;
+	ret = sr_driver_resolve(ctx, driver_spec, SR_PLUGIN_LOAD_DEFAULT,
+			&driver);
+	if (ret != SR_OK)
+		return ret;
+
+	if (!driver->context) {
+		ret = sr_driver_init(ctx, driver);
+		if (ret != SR_OK)
+			return ret;
+	}
+
+	*devices_out = sr_driver_scan(driver, scan_options);
+
+	return SR_OK;
+}

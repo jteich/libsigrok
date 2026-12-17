@@ -1381,6 +1381,7 @@ struct sr_serial_port {
 	char *description;
 };
 
+#include <libsigrok/driver-plugin.h>
 #include <libsigrok/proto.h>
 #include <libsigrok/version.h>
 

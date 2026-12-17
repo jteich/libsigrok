@@ -28,6 +28,7 @@ DISTCHECK_CONFIGURE_FLAGS = --disable-python
 CLEAN_EXTRA =
 
 FIRMWARE_DIR = $(datadir)/sigrok-firmware
+PLUGIN_DRIVER_DIR = $(libdir)/libsigrok/drivers/1
 
 local_includes = -Iinclude -I$(srcdir)/include -I$(srcdir)/src -I. @RPC_CFLAGS@
 if BINDINGS_CXX
@@ -37,7 +38,7 @@ endif
 if WIN32
 global_defs =
 else
-global_defs = -DFIRMWARE_DIR='"$(FIRMWARE_DIR)"'
+global_defs = -DFIRMWARE_DIR='"$(FIRMWARE_DIR)"' -DSR_SYSTEM_DRIVER_DIR='"$(PLUGIN_DRIVER_DIR)"'
 endif
 # Ensure that local include directories are always searched first.
 AM_CPPFLAGS = $(local_includes) $(global_defs)
@@ -72,7 +73,8 @@ libsigrok_la_SOURCES = \
 	src/error.c \
 	src/std.c \
 	src/sw_limits.c \
-	src/tcp.c
+	src/tcp.c \
+	src/plugin.c
 
 # Support code, shared among input and driver modules
 libsigrok_la_SOURCES += \
@@ -784,7 +786,8 @@ libsigrok_la_LDFLAGS = -version-info $(SR_LIB_VERSION) -no-undefined
 library_includedir = $(includedir)/libsigrok
 library_include_HEADERS = \
 	include/libsigrok/libsigrok.h \
-	include/libsigrok/proto.h
+	include/libsigrok/proto.h \
+	include/libsigrok/driver-plugin.h
 nodist_library_include_HEADERS = \
 	include/libsigrok/version.h
 noinst_HEADERS = src/libsigrok-internal.h

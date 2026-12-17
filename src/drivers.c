@@ -36,6 +36,36 @@ SR_PRIV extern const struct sr_dev_driver *sr_driver_list__start[];
 SR_PRIV extern const struct sr_dev_driver *sr_driver_list__stop[];
 
 /**
+ * Rebuild the NULL-terminated ctx->driver_list snapshot from ctx->drivers.
+ *
+ * Previous snapshots are retained in ctx->old_driver_lists until sr_exit()
+ * so callers holding an earlier sr_driver_list() pointer never see freed
+ * memory if plugins are loaded or unloaded mid-context.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ *
+ * @private
+ */
+SR_PRIV void sr_drivers_rebuild_list(struct sr_context *ctx)
+{
+	struct sr_dev_driver **list;
+	guint i;
+
+	if (!ctx || !ctx->drivers)
+		return;
+
+	list = g_new0(struct sr_dev_driver *, ctx->drivers->len + 1);
+	for (i = 0; i < ctx->drivers->len; i++)
+		list[i] = g_ptr_array_index(ctx->drivers, i);
+
+	if (ctx->driver_list)
+		ctx->old_driver_lists = g_slist_prepend(ctx->old_driver_lists,
+				ctx->driver_list);
+
+	ctx->driver_list = list;
+}
+
+/**
  * Initialize the driver list in a fresh libsigrok context.
  *
  * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
@@ -44,13 +74,39 @@ SR_PRIV extern const struct sr_dev_driver *sr_driver_list__stop[];
  */
 SR_API void sr_drivers_init(struct sr_context *ctx)
 {
-	GArray *array;
-
-	array = g_array_new(TRUE, FALSE, sizeof(struct sr_dev_driver *));
 #ifdef HAVE_DRIVERS
-	for (const struct sr_dev_driver **drivers = sr_driver_list__start + 1;
-	     drivers < sr_driver_list__stop; drivers++)
-		g_array_append_val(array, *drivers);
+	const struct sr_dev_driver **drivers;
 #endif
-	ctx->driver_list = (struct sr_dev_driver **)g_array_free(array, FALSE);
+
+	ctx->drivers = g_ptr_array_new();
+#ifdef HAVE_DRIVERS
+	for (drivers = sr_driver_list__start + 1;
+	     drivers < sr_driver_list__stop; drivers++)
+		g_ptr_array_add(ctx->drivers, (gpointer)*drivers);
+#endif
+	sr_drivers_rebuild_list(ctx);
+}
+
+/**
+ * Free the driver registry arrays in a libsigrok context.
+ *
+ * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
+ *
+ * @private
+ */
+SR_PRIV void sr_drivers_cleanup(struct sr_context *ctx)
+{
+	if (!ctx)
+		return;
+
+	g_free(ctx->driver_list);
+	ctx->driver_list = NULL;
+
+	g_slist_free_full(ctx->old_driver_lists, g_free);
+	ctx->old_driver_lists = NULL;
+
+	if (ctx->drivers) {
+		g_ptr_array_free(ctx->drivers, TRUE);
+		ctx->drivers = NULL;
+	}
 }

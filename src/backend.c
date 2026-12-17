@@ -301,11 +301,94 @@ static void print_resourcepaths(void)
  * @retval SR_ERR One or more drivers have issues.
  * @retval SR_ERR_ARG Invalid argument.
  */
+/**
+ * Sanity-check a single hardware driver struct.
+ *
+ * @param driver The driver struct to check.
+ *
+ * @retval SR_OK Driver struct is valid.
+ * @retval SR_ERR Driver struct has one or more missing fields.
+ *
+ * @private
+ */
+SR_PRIV int sr_driver_sanity_check(const struct sr_dev_driver *driver)
+{
+	int errors;
+	const char *d;
+
+	if (!driver)
+		return SR_ERR_ARG;
+
+	errors = 0;
+	d = (driver->name) ? driver->name : "NULL";
+
+	if (!driver->name) {
+		sr_err("No name in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->longname) {
+		sr_err("No longname in driver ('%s').", d);
+		errors++;
+	}
+	if (driver->api_version < 1) {
+		sr_err("API version in driver ('%s') < 1.", d);
+		errors++;
+	}
+	if (!driver->init) {
+		sr_err("No init in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->cleanup) {
+		sr_err("No cleanup in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->scan) {
+		sr_err("No scan in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->dev_list) {
+		sr_err("No dev_list in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->dev_clear) {
+		sr_err("No dev_clear in driver ('%s').", d);
+		errors++;
+	}
+	/* Note: config_get() is optional. */
+	if (!driver->config_set) {
+		sr_err("No config_set in driver ('%s').", d);
+		errors++;
+	}
+	/* Note: config_channel_set() is optional. */
+	/* Note: config_commit() is optional. */
+	if (!driver->config_list) {
+		sr_err("No config_list in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->dev_open) {
+		sr_err("No dev_open in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->dev_close) {
+		sr_err("No dev_close in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->dev_acquisition_start) {
+		sr_err("No dev_acquisition_start in driver ('%s').", d);
+		errors++;
+	}
+	if (!driver->dev_acquisition_stop) {
+		sr_err("No dev_acquisition_stop in driver ('%s').", d);
+		errors++;
+	}
+
+	return (errors == 0) ? SR_OK : SR_ERR;
+}
+
 static int sanity_check_all_drivers(const struct sr_context *ctx)
 {
-	int i, errors, ret = SR_OK;
+	int i, ret = SR_OK;
 	struct sr_dev_driver **drivers;
-	const char *d;
 
 	if (!ctx)
 		return SR_ERR_ARG;
@@ -314,78 +397,8 @@ static int sanity_check_all_drivers(const struct sr_context *ctx)
 
 	drivers = sr_driver_list(ctx);
 	for (i = 0; drivers[i]; i++) {
-		errors = 0;
-
-		d = (drivers[i]->name) ? drivers[i]->name : "NULL";
-
-		if (!drivers[i]->name) {
-			sr_err("No name in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->longname) {
-			sr_err("No longname in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (drivers[i]->api_version < 1) {
-			sr_err("API version in driver %d ('%s') < 1.", i, d);
-			errors++;
-		}
-		if (!drivers[i]->init) {
-			sr_err("No init in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->cleanup) {
-			sr_err("No cleanup in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->scan) {
-			sr_err("No scan in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->dev_list) {
-			sr_err("No dev_list in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->dev_clear) {
-			sr_err("No dev_clear in driver %d ('%s').", i, d);
-			errors++;
-		}
-		/* Note: config_get() is optional. */
-		if (!drivers[i]->config_set) {
-			sr_err("No config_set in driver %d ('%s').", i, d);
-			errors++;
-		}
-		/* Note: config_channel_set() is optional. */
-		/* Note: config_commit() is optional. */
-		if (!drivers[i]->config_list) {
-			sr_err("No config_list in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->dev_open) {
-			sr_err("No dev_open in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->dev_close) {
-			sr_err("No dev_close in driver %d ('%s').", i, d);
-			errors++;
-		}
-		if (!drivers[i]->dev_acquisition_start) {
-			sr_err("No dev_acquisition_start in driver %d ('%s').",
-			       i, d);
-			errors++;
-		}
-		if (!drivers[i]->dev_acquisition_stop) {
-			sr_err("No dev_acquisition_stop in driver %d ('%s').",
-			       i, d);
-			errors++;
-		}
-
-		/* Note: 'priv' is allowed to be NULL. */
-
-		if (errors == 0)
-			continue;
-
-		ret = SR_ERR;
+		if (sr_driver_sanity_check(drivers[i]) != SR_OK)
+			ret = SR_ERR;
 	}
 
 	return ret;
@@ -636,13 +649,18 @@ SR_API int sr_init(struct sr_context **ctx)
 	}
 #endif
 	sr_resource_set_hooks(context, NULL, NULL, NULL, NULL);
+	sr_plugins_init(context);
 
 	*ctx = context;
 	context = NULL;
 	ret = SR_OK;
 
 done:
-	g_free(context);
+	if (context) {
+		sr_plugins_cleanup(context);
+		sr_drivers_cleanup(context);
+		g_free(context);
+	}
 	return ret;
 }
 
@@ -664,6 +682,7 @@ SR_API int sr_exit(struct sr_context *ctx)
 	}
 
 	sr_hw_cleanup_all(ctx);
+	sr_plugins_cleanup(ctx);
 
 #ifdef _WIN32
 	WSACleanup();
@@ -676,7 +695,7 @@ SR_API int sr_exit(struct sr_context *ctx)
 	libusb_exit(ctx->libusb_ctx);
 #endif
 
-	g_free(sr_driver_list(ctx));
+	sr_drivers_cleanup(ctx);
 	g_free(ctx);
 
 	return SR_OK;

@@ -287,4 +287,22 @@ SR_API const char *sr_lib_version_string_get(void);
 SR_API const char *sr_strerror(int error_code);
 SR_API const char *sr_strerror_name(int error_code);
 
+/*--- plugin.c --------------------------------------------------------------*/
+
+SR_API int sr_plugin_add_search_path(struct sr_context *ctx,
+		const char *dir_path);
+SR_API int sr_plugin_discover_all(struct sr_context *ctx,
+		size_t *num_loaded);
+SR_API int sr_plugin_load_file(struct sr_context *ctx,
+		const char *filepath, uint32_t flags,
+		struct sr_plugin_handle **handle_out);
+SR_API int sr_plugin_unload(struct sr_context *ctx,
+		struct sr_plugin_handle *handle);
+SR_API int sr_driver_resolve(struct sr_context *ctx,
+		const char *driver_spec, uint32_t flags,
+		struct sr_dev_driver **driver_out);
+SR_API int sr_device_probe_with_driver(struct sr_context *ctx,
+		const char *driver_spec, GSList *scan_options,
+		GSList **devices_out);
+
 #endif

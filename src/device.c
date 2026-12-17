@@ -380,14 +380,27 @@ SR_API GArray *sr_dev_options(const struct sr_dev_driver *driver,
 	uint32_t opt;
 	gsize num_opts, i;
 	GArray *result;
+	gboolean got_lazy;
 
-	if (!driver || !driver->config_list)
+	if (!driver)
 		return NULL;
 
 	if (sdi && sdi->driver != driver)
 		return NULL;
 
-	if (driver->config_list(SR_CONF_DEVICE_OPTIONS, &gvar, sdi, cg) != SR_OK)
+	got_lazy = FALSE;
+	if (sr_plugin_driver_is_lazy(driver)) {
+		if (!sdi && !cg &&
+		    sr_plugin_lazy_config_list(driver,
+				SR_CONF_DEVICE_OPTIONS, &gvar) == SR_OK) {
+			got_lazy = TRUE;
+		} else if (sr_plugin_driver_ensure_loaded(driver) != SR_OK) {
+			return NULL;
+		}
+	}
+
+	if (!got_lazy && (!driver->config_list ||
+	    driver->config_list(SR_CONF_DEVICE_OPTIONS, &gvar, sdi, cg) != SR_OK))
 		return NULL;
 
 	opts = g_variant_get_fixed_array(gvar, &num_opts, sizeof(uint32_t));

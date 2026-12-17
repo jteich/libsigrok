@@ -665,6 +665,7 @@ AM_CONDITIONAL([BINDINGS_JAVA], [test "x$BINDINGS_JAVA" = xyes])
 ##############################
 
 # Add mandatory dependencies to module list.
+SR_APPEND([SR_PKGLIBS], ['gmodule-2.0 >= 2.32.0'])
 SR_APPEND([SR_PKGLIBS], ['libzip >= 0.11'])
 AC_SUBST([SR_PKGLIBS])
 

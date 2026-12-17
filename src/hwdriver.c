@@ -827,6 +827,11 @@ SR_API int sr_config_get(const struct sr_dev_driver *driver,
 	if (!driver || !data)
 		return SR_ERR;
 
+	if (sr_plugin_driver_is_lazy(driver)) {
+		if ((ret = sr_plugin_driver_ensure_loaded(driver)) != SR_OK)
+			return ret;
+	}
+
 	if (!driver->config_get)
 		return SR_ERR_ARG;
 
@@ -969,6 +974,19 @@ SR_API int sr_config_list(const struct sr_dev_driver *driver,
 
 	if (!driver || !data)
 		return SR_ERR;
+
+	if (sr_plugin_driver_is_lazy(driver)) {
+		if (!sdi && !cg &&
+		    (key == SR_CONF_SCAN_OPTIONS ||
+		     key == SR_CONF_DEVICE_OPTIONS) &&
+		    sr_plugin_lazy_config_list(driver, key, data) == SR_OK) {
+			log_key(sdi, cg, key, SR_CONF_LIST, *data);
+			g_variant_ref_sink(*data);
+			return SR_OK;
+		}
+		if ((ret = sr_plugin_driver_ensure_loaded(driver)) != SR_OK)
+			return ret;
+	}
 
 	if (!driver->config_list)
 		return SR_ERR_ARG;

@@ -1203,9 +1203,25 @@ static inline void write_dblle_inc(uint8_t **p, double x)
 	SR_REGISTER_DEV_DRIVER_LIST(name##_list, &name);
 
 SR_API void sr_drivers_init(struct sr_context *context);
+SR_PRIV void sr_drivers_rebuild_list(struct sr_context *ctx);
+SR_PRIV void sr_drivers_cleanup(struct sr_context *ctx);
+SR_PRIV int sr_driver_sanity_check(const struct sr_dev_driver *driver);
+
+SR_PRIV void sr_plugins_init(struct sr_context *ctx);
+SR_PRIV void sr_plugins_cleanup(struct sr_context *ctx);
+SR_PRIV gboolean sr_plugin_driver_is_lazy(const struct sr_dev_driver *driver);
+SR_PRIV int sr_plugin_driver_ensure_loaded(const struct sr_dev_driver *driver);
+SR_PRIV int sr_plugin_lazy_config_list(const struct sr_dev_driver *driver,
+		uint32_t key, GVariant **data);
+SR_PRIV const struct sr_host_api *sr_plugin_host_api_get(void);
 
 struct sr_context {
 	struct sr_dev_driver **driver_list;
+	GPtrArray *drivers;
+	GSList *old_driver_lists;
+	GList *plugin_handles;
+	GList *plugin_slots;
+	GSList *plugin_search_paths;
 #ifdef HAVE_LIBUSB_1_0
 	libusb_context *libusb_ctx;
 #endif
