@@ -461,6 +461,9 @@ extern SR_SDK_INTERNAL const struct sr_host_api *sr_sdk_host;
 static inline int sr_sdk_bind_host(const struct sr_host_api *host)
 {
 	if (!host || host->abi_major != SR_PLUGIN_ABI_MAJOR ||
+#if SR_PLUGIN_ABI_MINOR > 0
+	    host->abi_minor < SR_PLUGIN_ABI_MINOR ||
+#endif
 	    host->struct_size < sizeof(struct sr_host_api))
 		return SR_ERR;
 
@@ -547,10 +550,10 @@ static const uint32_t sr_sdk_no_opts_[1] G_GNUC_UNUSED = { 0 };
 		(size_t)0 : ARRAY_SIZE(a))
 
 #define SR_SDK_STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts) \
-	sr_sdk_host->opts_config_list((key), (data), (sdi), (cg), \
+	((sr_sdk_host) ? sr_sdk_host->opts_config_list((key), (data), (sdi), (cg), \
 		SR_SDK_OPTS_PAIR_(scanopts), \
 		SR_SDK_OPTS_PAIR_(drvopts), \
-		SR_SDK_OPTS_PAIR_(devopts))
+		SR_SDK_OPTS_PAIR_(devopts)) : SR_ERR_BUG)
 
 #if !defined(LIBSIGROK_LIBSIGROK_INTERNAL_H) && !defined(SR_SDK_NO_COMPAT_MACROS)
 
@@ -562,11 +565,16 @@ static const uint32_t sr_sdk_no_opts_[1] G_GNUC_UNUSED = { 0 };
 #define STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts) \
 	SR_SDK_STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts)
 
-#define sr_spew(...) sr_sdk_host->log(SR_LOG_SPEW, LOG_PREFIX, __VA_ARGS__)
-#define sr_dbg(...)  sr_sdk_host->log(SR_LOG_DBG,  LOG_PREFIX, __VA_ARGS__)
-#define sr_info(...) sr_sdk_host->log(SR_LOG_INFO, LOG_PREFIX, __VA_ARGS__)
-#define sr_warn(...) sr_sdk_host->log(SR_LOG_WARN, LOG_PREFIX, __VA_ARGS__)
-#define sr_err(...)  sr_sdk_host->log(SR_LOG_ERR,  LOG_PREFIX, __VA_ARGS__)
+#define sr_spew(...) \
+	((sr_sdk_host) ? sr_sdk_host->log(SR_LOG_SPEW, LOG_PREFIX, __VA_ARGS__) : SR_ERR_BUG)
+#define sr_dbg(...) \
+	((sr_sdk_host) ? sr_sdk_host->log(SR_LOG_DBG,  LOG_PREFIX, __VA_ARGS__) : SR_ERR_BUG)
+#define sr_info(...) \
+	((sr_sdk_host) ? sr_sdk_host->log(SR_LOG_INFO, LOG_PREFIX, __VA_ARGS__) : SR_ERR_BUG)
+#define sr_warn(...) \
+	((sr_sdk_host) ? sr_sdk_host->log(SR_LOG_WARN, LOG_PREFIX, __VA_ARGS__) : SR_ERR_BUG)
+#define sr_err(...) \
+	((sr_sdk_host) ? sr_sdk_host->log(SR_LOG_ERR,  LOG_PREFIX, __VA_ARGS__) : SR_ERR_BUG)
 
 #endif /* !LIBSIGROK_LIBSIGROK_INTERNAL_H && !SR_SDK_NO_COMPAT_MACROS */
 

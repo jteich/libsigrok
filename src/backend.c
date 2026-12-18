@@ -396,7 +396,9 @@ static int sanity_check_all_drivers(const struct sr_context *ctx)
 
 	sr_spew("Sanity-checking all drivers.");
 
-	drivers = sr_driver_list(ctx);
+	drivers = ctx->driver_list;
+	if (!drivers)
+		return SR_ERR;
 	for (i = 0; drivers[i]; i++) {
 		if (sr_driver_sanity_check(drivers[i]) != SR_OK)
 			ret = SR_ERR;

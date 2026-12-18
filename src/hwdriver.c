@@ -416,6 +416,8 @@ SR_API struct sr_dev_driver **sr_driver_list(const struct sr_context *ctx)
 	if (!ctx)
 		return NULL;
 
+	((struct sr_context *)ctx)->driver_list_exposed = TRUE;
+
 	return ctx->driver_list;
 }
 
@@ -609,7 +611,9 @@ SR_PRIV void sr_hw_cleanup_all(const struct sr_context *ctx)
 
 	sr_dbg("Cleaning up all drivers.");
 
-	drivers = sr_driver_list(ctx);
+	drivers = ctx->driver_list;
+	if (!drivers)
+		return;
 	for (i = 0; drivers[i]; i++) {
 		if (drivers[i]->cleanup)
 			drivers[i]->cleanup(drivers[i]);

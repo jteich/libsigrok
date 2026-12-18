@@ -515,7 +515,7 @@ List values use `;` as separator (`GKeyFile` string lists):
   - `Transports`: `serial`, `usb`, `hid`, `scpi`, `tcp`, `modbus`, `bt` (or `bluetooth`).
   - `Features`: `continuous`, `frame-limit`, `hw-trigger`, `sw-trigger`, `firmware-req`, `hotplug`.
   - `USBMatches`: Hex `VID:PID` pairs (e.g. `3195:f190`), queried without `dlopen()` by `sr_drivers_find_by_usb()` and `sr_drivers_scan_usb()`.
-  - `SCPIMatches`: Case-insensitive prefix or PCRE regex patterns matched against `*IDN?` responses by `sr_drivers_find_by_scpi_idn()`.
+  - `SCPIMatches`: Case-insensitive PCRE regex patterns (anchor prefixes with `^`, e.g. `^ACME,SCOPE-8,`) matched against `*IDN?` responses by `sr_drivers_find_by_scpi_idn()`.
 
 ---
 

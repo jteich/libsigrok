@@ -44,20 +44,22 @@ The runtime plugin architecture lifts those constraints while maintaining four s
 ```c
 struct sr_context {
 	struct sr_dev_driver **driver_list;
+	gboolean driver_list_exposed;
 	GPtrArray *drivers;
 	GSList *old_driver_lists;
 	GList *plugin_handles;
 	GList *plugin_slots;
+	GList *retired_plugin_slots;
 	GSList *plugin_search_paths;
 	GList *synthesized_caps;
 	...
 };
 ```
 
-### Snapshot Retention (`old_driver_lists`)
+### Snapshot Retention (`old_driver_lists` & `retired_plugin_slots`)
 1. During `sr_drivers_init(ctx)`, all compiled-in drivers between `sr_driver_list__start` and `sr_driver_list__stop` are appended to `ctx->drivers`, and `sr_drivers_rebuild_list(ctx)` allocates the `NULL`-terminated `ctx->driver_list` array returned by `sr_driver_list(ctx)`.
 2. Whenever a plugin is loaded, overrides an existing driver, or is unloaded at runtime, `ctx->drivers` is mutated and `sr_drivers_rebuild_list(ctx)` builds a fresh `NULL`-terminated `ctx->driver_list`.
-3. Rather than freeing the previous `ctx->driver_list` immediately, `sr_drivers_rebuild_list(ctx)` pushes the retired array onto `ctx->old_driver_lists`, where it stays valid until `sr_drivers_cleanup(ctx)` runs during `sr_exit(ctx)`. This guarantees that frontends or bindings iterating a cached `struct sr_dev_driver **` snapshot across calls that trigger plugin loads never experience use-after-free bugs.
+3. If `ctx->driver_list` has already been handed out via `sr_driver_list(ctx)` (`driver_list_exposed == TRUE`), `sr_drivers_rebuild_list(ctx)` pushes the previous array onto `ctx->old_driver_lists` (otherwise freeing unexposed intermediate arrays immediately so batch discovery causes zero snapshot churn). Likewise, unloaded plugin slots have their callbacks replaced with inert unloaded stubs and are retained in `ctx->retired_plugin_slots` until `sr_exit(ctx)`, ensuring callers holding an older `struct sr_dev_driver **` snapshot or `struct sr_dev_driver *` never experience use-after-free bugs or jump into unmapped module code.
 
 ---
 
@@ -133,16 +135,16 @@ Embedding a mutable `struct sr_dev_driver drv` copy inside each `sr_plugin_drive
 When a plugin registers a driver whose `name` already exists in `ctx->drivers`:
 1. If `SR_PLUGIN_LOAD_NO_OVERRIDE` was passed, registration fails with `SR_ERR`.
 2. For directory discovery (`prio < SR_DRV_PRIO_EXPLICIT`), if `slot->prio <= existing_prio`, the new candidate is skipped (`first/highest-precedence wins`). Explicit file loads (`SR_DRV_PRIO_EXPLICIT`) always override unless `SR_PLUGIN_LOAD_NO_OVERRIDE` is set or the target driver is busy.
-3. `driver_is_busy(existing_drv)` inspects `existing_drv->dev_list()`: if any `sr_dev_inst` is attached to a session (`sdi->session != NULL`) or has status `SR_ST_ACTIVE`, `SR_ST_INITIALIZING`, or `SR_ST_STOPPING`, the override is rejected so live acquisitions cannot be corrupted.
-4. Otherwise, any cached synthesized capabilities on `existing_drv` are invalidated, `existing_drv->cleanup()` is called if it was initialized, `slot->shadowed_drv` records `existing_drv`, and `ctx->drivers[idx]` is replaced in-place with `&slot->drv` (logging `sr_info("Driver '%s' overridden by plugin %s.", ...)`).
+3. `driver_is_busy(existing_drv)` inspects `existing_drv->dev_list()`: if any `sr_dev_inst` instances exist (whether active, attached to a session, or inactive after `sr_driver_scan()` before `sr_dev_clear()`), the override is rejected so live device instances held by the caller cannot be freed prematurely.
+4. Otherwise, any cached synthesized capabilities on `existing_drv` are invalidated, `existing_drv->cleanup()` is called if it was initialized (preserving initialization state onto the overriding driver), `slot->shadowed_drv` records `existing_drv`, and `ctx->drivers[idx]` is replaced in-place with `&slot->drv` (logging `sr_info("Driver '%s' overridden by plugin %s.", ...)`).
 
 When `sr_plugin_unload(ctx, handle)` is called:
-- It first verifies none of `handle->slots` are busy via `driver_is_busy()`.
-- Each active slot cleans up its driver context and restores `slot->shadowed_drv` into `ctx->drivers` (or removes the entry if no driver was shadowed).
-- `desc->module_onunload()` is invoked (if `module_onload` ran), and `g_module_close()` unmaps the shared object.
+- It first verifies none of `handle->slots` own live device instances via `driver_is_busy()`.
+- Each active slot cleans up its driver context and restores `slot->shadowed_drv` into `ctx->drivers` (re-initializing it if the driver was initialized prior to or during the override, or removing the entry if no driver was shadowed), then retires the slot with inert stubs into `ctx->retired_plugin_slots`.
+- Loaded `GModule`s are reference-counted across `sr_context` instances: `desc->module_onload()` runs once when the shared object is first mapped into the process, and `desc->module_onunload()` + `g_module_close()` run when the last `sr_context` releases it.
 
 ### Multi-Driver Bundle Atomicity
-A single `.so` may export `num_drivers > 1`. `plugin_load_file_internal()` sanity-checks *all* drivers in `desc->drivers[]` before calling `module_onload()`. If slot registration fails mid-way (for instance, driver 2 collides with an active busy device), `sr_plugin_unload()` rolls back driver 1, restores any shadowed driver, runs `module_onunload()`, and closes the `GModule`.
+A single `.so` may export `num_drivers > 1`. `plugin_load_file_internal()` sanity-checks *all* drivers in `desc->drivers[]` before calling `module_onload()`. If slot registration fails mid-way (for instance, driver 2 collides with a busy driver), any pre-existing lazy manifest slots upgraded during the attempt are reverted to their lazy proxy state and any newly registered slots are rolled back via `sr_plugin_unload()`.
 
 ### `sr_exit()` Shutdown Sequence (`src/backend.c`)
 Teardown order during `sr_exit(ctx)` is critical:
@@ -187,6 +189,6 @@ In `<libsigrok/driver-sdk.h>`, `sr_sdk_host` is declared `extern SR_SDK_INTERNAL
    - Once at least one scanned `sr_dev_inst` exists in `driver->dev_list()`, re-enriches `device_options`, `trigger_matches`, `channel_groups` (`name`, `channel_type`, channel count, per-group `SR_CONF_DEVICE_OPTIONS`), `feature_flags`, and concrete `sdi->inst_type` transport flags.
 
 ### Zero-`dlopen` Bus Matching (`sr_drivers_find_by_usb`, `sr_drivers_find_by_scpi_idn`, `sr_drivers_scan_usb`)
-To avoid probing all 200+ drivers during hardware auto-discovery:
+To avoid probing all drivers during plugin hardware auto-discovery (note: matching applies to drivers providing declarative `struct sr_hw_match` rules via plugin capabilities or `.manifest` sidecars; legacy compiled-in drivers without declarative match tables are not included):
 - For **lazy manifest slots** (`slot->is_lazy == TRUE`), `drivers_find_matching()` checks `slot->manifest_hw_matches` (`USBMatches=` / `SCPIMatches=`) **in memory** without opening the shared library. Only slots whose manifest rule matches the target `VID:PID` or `*IDN?` string are upgraded via `sr_plugin_driver_ensure_loaded()` and returned.
 - `sr_drivers_scan_usb(ctx, &devices)` enumerates attached USB `VID:PID` pairs once via `libusb_get_device_list()`, deduplicates matching drivers via `sr_drivers_find_by_usb()`, initializes them if needed, and runs `sr_driver_scan()` exclusively on those drivers.

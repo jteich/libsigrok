@@ -58,11 +58,17 @@ SR_PRIV void sr_drivers_rebuild_list(struct sr_context *ctx)
 	for (i = 0; i < ctx->drivers->len; i++)
 		list[i] = g_ptr_array_index(ctx->drivers, i);
 
-	if (ctx->driver_list)
-		ctx->old_driver_lists = g_slist_prepend(ctx->old_driver_lists,
-				ctx->driver_list);
+	if (ctx->driver_list) {
+		if (ctx->driver_list_exposed)
+			ctx->old_driver_lists = g_slist_prepend(
+					ctx->old_driver_lists,
+					ctx->driver_list);
+		else
+			g_free(ctx->driver_list);
+	}
 
 	ctx->driver_list = list;
+	ctx->driver_list_exposed = FALSE;
 }
 
 /**
@@ -101,6 +107,7 @@ SR_PRIV void sr_drivers_cleanup(struct sr_context *ctx)
 
 	g_free(ctx->driver_list);
 	ctx->driver_list = NULL;
+	ctx->driver_list_exposed = FALSE;
 
 	g_slist_free_full(ctx->old_driver_lists, g_free);
 	ctx->old_driver_lists = NULL;

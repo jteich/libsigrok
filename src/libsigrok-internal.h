@@ -20,6 +20,28 @@
 #ifndef LIBSIGROK_LIBSIGROK_INTERNAL_H
 #define LIBSIGROK_LIBSIGROK_INTERNAL_H
 
+/*
+ * If <libsigrok/driver-sdk.h> was included before "libsigrok-internal.h",
+ * clear its plugin-side compatibility macros so internal definitions win.
+ */
+#ifdef LIBSIGROK_DRIVER_SDK_H
+#undef SR_CONF_SCAN_OPTIONS
+#undef SR_CONF_DEVICE_OPTIONS
+#undef SR_CONF_MASK
+#undef SR_RECEIVE_DATA_CALLBACK
+#undef ALL_ZERO
+#undef SR_CHANNEL_SET_ENABLED
+#undef SERIAL_RDWR
+#undef SERIAL_RDONLY
+#undef NO_OPTS
+#undef STD_CONFIG_LIST
+#undef sr_spew
+#undef sr_dbg
+#undef sr_info
+#undef sr_warn
+#undef sr_err
+#endif
+
 #include "config.h"
 
 #include <glib.h>
@@ -1217,10 +1239,12 @@ SR_PRIV const struct sr_host_api *sr_plugin_host_api_get(void);
 
 struct sr_context {
 	struct sr_dev_driver **driver_list;
+	gboolean driver_list_exposed;
 	GPtrArray *drivers;
 	GSList *old_driver_lists;
 	GList *plugin_handles;
 	GList *plugin_slots;
+	GList *retired_plugin_slots;
 	GSList *plugin_search_paths;
 	GList *synthesized_caps;
 #ifdef HAVE_LIBUSB_1_0

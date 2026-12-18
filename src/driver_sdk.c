@@ -33,6 +33,11 @@
 
 static int sdk_std_init(struct sr_dev_driver *di, struct sr_context *sr_ctx)
 {
+	if (di && di->context && di->cleanup) {
+		di->cleanup(di);
+		di->context = NULL;
+	}
+
 	return std_init(di, sr_ctx);
 }
 
