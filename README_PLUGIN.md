@@ -506,7 +506,7 @@ List values use `;` as separator (`GKeyFile` string lists):
 - **Required**:
   - `Name`: Driver ID (`[a-z0-9-_]+`), matching `sr_dev_driver.name`.
   - `LongName`: Human-readable name shown in `sigrok-cli -L` and PulseView.
-  - `Library`: Shared library filename (relative to the manifest directory) or absolute path.
+  - `Library`: Shared library filename (relative to the manifest directory) or absolute path. On Windows use `/` as the separator, since backslashes are escape characters in manifests.
   - `ABIMajor`: Must match `SR_PLUGIN_ABI_MAJOR` (`1`).
 - **Optional**:
   - `Version`, `Author`, `License`: Metadata surfaced in `struct sr_driver_capabilities` if the C descriptor omits them.
@@ -560,7 +560,7 @@ install(FILES acme-scope.manifest DESTINATION "${SR_PLUGIN_DIR}")
 2. Programmatic directories added via `sr_plugin_add_search_path()`
 3. `$SIGROK_DRIVER_PATH` (`:`-separated on Unix, `;`-separated on Windows)
 4. User data directory: `$XDG_DATA_HOME/libsigrok/drivers/1/` (typically `~/.local/share/libsigrok/drivers/1/`)
-5. System plugin directories: `${libdir}/libsigrok/drivers/1/` and `$XDG_DATA_DIRS/libsigrok/drivers/1/`
+5. System plugin directories: `${libdir}/libsigrok/drivers/1/` (on Windows `lib\libsigrok\drivers\1` below the directory that libsigrok is installed in) and `$XDG_DATA_DIRS/libsigrok/drivers/1/`
 6. Built-in drivers compiled directly into `libsigrok`
 
 ### Testing Your Plugin

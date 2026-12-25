@@ -902,8 +902,6 @@ tests_main_SOURCES = \
 	tests/conv.c \
 	tests/plugin.c
 
-tests_main_CPPFLAGS = $(AM_CPPFLAGS) \
-	-DTEST_PLUGIN_DIR='"$(abs_top_builddir)/tests/.libs"'
 tests_main_LDADD = libsigrok.la $(SR_EXTRA_LIBS) $(TESTS_LIBS)
 
 # Driver plugins which get loaded by tests/plugin.c. The -rpath option makes

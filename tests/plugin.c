@@ -31,14 +31,38 @@
 #define MODULE_EXT ".so"
 #endif
 
-#define PLUGIN_A TEST_PLUGIN_DIR "/plugin_a" MODULE_EXT
-#define PLUGIN_B TEST_PLUGIN_DIR "/plugin_b" MODULE_EXT
-#define PLUGIN_BUNDLE TEST_PLUGIN_DIR "/plugin_bundle" MODULE_EXT
+/* Relative to the build directory, which the testsuite gets run in. */
+#define PLUGIN_DIR "tests/.libs"
 
+static char *PLUGIN_A, *PLUGIN_B, *PLUGIN_BUNDLE;
 static char *tmpdir;
+
+/* Backslashes are special in manifests. Windows accepts slashes, too. */
+static char *use_slashes(char *path)
+{
+#ifdef _WIN32
+	g_strdelimit(path, "\\", '/');
+#endif
+	return path;
+}
+
+static char *plugin_path(const char *name)
+{
+	char *cwd, *path;
+
+	cwd = g_get_current_dir();
+	path = g_strdup_printf("%s/%s/%s%s", cwd, PLUGIN_DIR, name, MODULE_EXT);
+	g_free(cwd);
+
+	return use_slashes(path);
+}
 
 static void setup(void)
 {
+	PLUGIN_A = plugin_path("plugin_a");
+	PLUGIN_B = plugin_path("plugin_b");
+	PLUGIN_BUNDLE = plugin_path("plugin_bundle");
+
 	/* Keep plugins which are installed on the system out of the tests. */
 	g_setenv("SIGROK_NO_PLUGINS", "1", TRUE);
 	srtest_setup();
@@ -46,6 +70,7 @@ static void setup(void)
 
 	tmpdir = g_dir_make_tmp("sr-plugin-test-XXXXXX", NULL);
 	ck_assert_msg(tmpdir != NULL, "No temporary directory.");
+	use_slashes(tmpdir);
 }
 
 static void teardown(void)
@@ -67,6 +92,9 @@ static void teardown(void)
 	g_rmdir(tmpdir);
 	g_free(tmpdir);
 	tmpdir = NULL;
+	g_free(PLUGIN_A);
+	g_free(PLUGIN_B);
+	g_free(PLUGIN_BUNDLE);
 }
 
 /* Copy a plugin to the temporary directory. Returns the copy's path. */
@@ -287,12 +315,18 @@ static int count_warnings(void *cb_data, int loglevel, const char *format,
 /* Malformed or unknown manifest values must not get dropped silently. */
 START_TEST(test_manifest_warnings)
 {
+	int loglevel;
+
 	write_manifest("test-x", PLUGIN_A, "SCPIMatches=^ACME,DS\\d+\n"
 		"Classes=logic-analyzer;bogus;\nScanOptions=conn;bogus;");
 	warnings = 0;
+	/* Without fork(), other tests' log level remains in effect. */
+	loglevel = sr_log_loglevel_get();
+	sr_log_loglevel_set(SR_LOG_WARN);
 	sr_log_callback_set(count_warnings, NULL);
 	discover();
 	sr_log_callback_set_default();
+	sr_log_loglevel_set(loglevel);
 	ck_assert_int_eq(warnings, 3);
 	ck_assert(find("test-x") != NULL);
 }
@@ -390,7 +424,7 @@ START_TEST(test_lazy_override_failure)
 
 	path = g_build_filename(tmpdir, "broken.bin", NULL);
 	ck_assert(g_file_set_contents(path, "junk", -1, NULL));
-	write_manifest("test-x", path, "");
+	write_manifest("test-x", use_slashes(path), "");
 	g_free(path);
 	discover();
 	ck_assert(find("test-x") == driver);
@@ -421,6 +455,30 @@ START_TEST(test_resolve_paths)
 
 	ck_assert_int_eq(sr_driver_resolve(srtest_ctx,
 		"no-such-plugin" MODULE_EXT, 0, &driver), SR_ERR);
+}
+END_TEST
+
+/* Different spellings of a path must yield the same plugin. */
+START_TEST(test_path_spelling)
+{
+	struct sr_plugin_handle *handle;
+	char *path, *dir, *other;
+
+	/* "\303\244" is a small letter a with diaeresis in UTF-8. */
+	path = copy_plugin(PLUGIN_A, "Pl\303\244gin" MODULE_EXT);
+	handle = load(path);
+	dir = g_path_get_basename(tmpdir);
+	other = g_strdup_printf("%s/../%s/./Pl\303\244gin" MODULE_EXT,
+		tmpdir, dir);
+	ck_assert(load(other) == handle);
+	g_free(other);
+#ifdef _WIN32
+	other = g_strdup_printf("%s\\pL\303\244GIN.DLL", tmpdir);
+	ck_assert(load(other) == handle);
+	g_free(other);
+#endif
+	g_free(dir);
+	g_free(path);
 }
 END_TEST
 
@@ -460,6 +518,7 @@ Suite *suite_plugin(void)
 	tcase_add_test(tc, test_lazy_override_keeps_init);
 	tcase_add_test(tc, test_lazy_override_failure);
 	tcase_add_test(tc, test_resolve_paths);
+	tcase_add_test(tc, test_path_spelling);
 	tcase_add_test(tc, test_no_override);
 	suite_add_tcase(s, tc);
 

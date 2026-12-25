@@ -24,6 +24,10 @@
 #include <config.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <glib.h>
 #include <gmodule.h>
 #include <libsigrok/libsigrok.h>
@@ -129,25 +133,112 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 		struct sr_plugin_handle **handle_out);
 /** @endcond */
 
-static char *canonicalize_path(const char *path)
+#ifdef _WIN32
+/**
+ * Windows counterpart of realpath(). Like all glib functions this takes and
+ * returns UTF-8. The result has the spelling that's stored in the filesystem,
+ * so that differences in case or separators don't matter.
+ */
+static char *resolve_path(const char *path)
+{
+	wchar_t *wpath, *wfinal, *wlong, *start;
+	HANDLE file;
+	DWORD len;
+	char *result;
+
+	wpath = (wchar_t *)g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+	if (!wpath)
+		return NULL;
+	/* The flag is required for directories. */
+	file = CreateFileW(wpath, 0,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	g_free(wpath);
+	if (file == INVALID_HANDLE_VALUE)
+		return NULL;
+
+	result = NULL;
+	len = GetFinalPathNameByHandleW(file, NULL, 0, 0);
+	if (len > 0) {
+		wfinal = g_new0(wchar_t, len + 1);
+		len = GetFinalPathNameByHandleW(file, wfinal, len + 1, 0);
+		if (len > 0) {
+			/* Strip the prefix, "\\?\C:\x" or "\\?\UNC\srv\x". */
+			start = wfinal;
+			if (wcsncmp(start, L"\\\\?\\UNC\\", 8) == 0) {
+				start += 6;
+				*start = L'\\';
+			} else if (wcsncmp(start, L"\\\\?\\", 4) == 0) {
+				start += 4;
+			}
+			/* Get the stored spelling of all path components. */
+			wlong = NULL;
+			len = GetLongPathNameW(start, NULL, 0);
+			if (len > 0) {
+				wlong = g_new0(wchar_t, len + 1);
+				if (GetLongPathNameW(start, wlong, len + 1) > 0)
+					start = wlong;
+			}
+			result = g_utf16_to_utf8((const gunichar2 *)start, -1,
+					NULL, NULL, NULL);
+			g_free(wlong);
+		}
+		g_free(wfinal);
+	}
+	CloseHandle(file);
+
+	return result;
+}
+
+/**
+ * Get the plugin directory which belongs to this libsigrok installation.
+ *
+ * Installations can be moved on Windows, so derive the directory from the
+ * location of the DLL (or of the executable when statically linked).
+ */
+static char *get_installed_plugin_dir(void)
+{
+	HMODULE module;
+	char *prefix, *dir;
+
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+			GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCWSTR)(void *)&loaded_modules, &module))
+		return NULL;
+	prefix = g_win32_get_package_installation_directory_of_module(module);
+	if (!prefix)
+		return NULL;
+	dir = g_build_filename(prefix, "lib", "libsigrok", "drivers", "1",
+			NULL);
+	g_free(prefix);
+
+	return dir;
+}
+#else
+static char *resolve_path(const char *path)
 {
 	char *resolved, *dup;
+
+	resolved = realpath(path, NULL);
+	if (!resolved)
+		return NULL;
+	dup = g_strdup(resolved);
+	free(resolved);
+
+	return dup;
+}
+#endif
+
+static char *canonicalize_path(const char *path)
+{
+	char *resolved;
 
 	if (!path || !*path)
 		return NULL;
 
-#ifdef _WIN32
-	resolved = _fullpath(NULL, path, 0);
-#else
-	resolved = realpath(path, NULL);
-#endif
-	if (resolved) {
-		dup = g_strdup(resolved);
-		free(resolved);
-		return dup;
-	}
+	resolved = resolve_path(path);
 
-	return g_strdup(path);
+	return resolved ? resolved : g_strdup(path);
 }
 
 static gboolean plugins_disabled_by_env(void)
@@ -2031,6 +2122,13 @@ static GSList *collect_search_paths_with_prio(struct sr_context *ctx,
 #ifdef SR_SYSTEM_DRIVER_DIR
 	paths = g_slist_append(paths, g_strdup(SR_SYSTEM_DRIVER_DIR));
 	g_array_append_val(prios, prio);
+#endif
+#ifdef _WIN32
+	sys_dir = get_installed_plugin_dir();
+	if (sys_dir) {
+		paths = g_slist_append(paths, sys_dir);
+		g_array_append_val(prios, prio);
+	}
 #endif
 	datadirs = g_get_system_data_dirs();
 	while (datadirs && *datadirs) {
