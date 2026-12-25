@@ -92,7 +92,7 @@ For each directory in the search path list, entries are sorted lexicographically
    - Any `.so` (Linux/BSD), `.dylib`/`.so` (macOS), or `.dll` (Windows) not claimed by a `.manifest` in that directory and not already loaded in `ctx->plugin_handles` is opened via `plugin_load_file_internal()` (`G_MODULE_BIND_LOCAL`).
    - Non-plugin helper `.so` files missing `sr_plugin_query` or targeting an incompatible ABI are logged at `SR_LOG_WARN` and skipped gracefully without aborting directory discovery.
 3. **Tier 3 — Explicit Path & On-Demand Name Resolution (`sr_driver_resolve`)**:
-   - If `driver_spec` contains `/`, `\`, or `#`, or ends with `.so`/`.dylib`/`.dll`, `sr_driver_resolve()` splits any `#subdriver` suffix, loads the file directly at `SR_DRV_PRIO_EXPLICIT`, and selects the requested driver.
+   - If `driver_spec` contains `/`, `\`, or `#`, or ends with `.so`/`.dylib`/`.dll`, `sr_driver_resolve()` splits any `#subdriver` suffix (at the last `#`, unless the whole spec names an existing file), loads the file directly at `SR_DRV_PRIO_EXPLICIT`, and selects the requested driver.
    - Otherwise, if `driver_spec` is not yet in `ctx->drivers`, `find_and_load_in_search_paths()` probes each search directory for `<name>.manifest`, `libsr_drv_<name>.<ext>`, `libsr_drv_<underscored>.<ext>`, and `<name>.<ext>`.
 
 ---
@@ -136,7 +136,7 @@ When a plugin registers a driver whose `name` already exists in `ctx->drivers`:
 1. If `SR_PLUGIN_LOAD_NO_OVERRIDE` was passed, registration fails with `SR_ERR`.
 2. For directory discovery (`prio < SR_DRV_PRIO_EXPLICIT`), if `slot->prio <= existing_prio`, the new candidate is skipped (`first/highest-precedence wins`). Explicit file loads (`SR_DRV_PRIO_EXPLICIT`) always override unless `SR_PLUGIN_LOAD_NO_OVERRIDE` is set or the target driver is busy.
 3. `driver_is_busy(existing_drv)` inspects `existing_drv->dev_list()`: if any `sr_dev_inst` instances exist (whether active, attached to a session, or inactive after `sr_driver_scan()` before `sr_dev_clear()`), the override is rejected so live device instances held by the caller cannot be freed prematurely.
-4. Otherwise, any cached synthesized capabilities on `existing_drv` are invalidated, `existing_drv->cleanup()` is called if it was initialized (preserving initialization state onto the overriding driver), `slot->shadowed_drv` records `existing_drv`, and `ctx->drivers[idx]` is replaced in-place with `&slot->drv` (logging `sr_info("Driver '%s' overridden by plugin %s.", ...)`).
+4. Otherwise, any cached synthesized capabilities on `existing_drv` are invalidated, `existing_drv->cleanup()` is called if it was initialized (preserving initialization state onto the overriding driver, which loads the library if that is a lazy proxy), `slot->shadowed_drv` records `existing_drv`, and `ctx->drivers[idx]` is replaced in-place with `&slot->drv` (logging `sr_info("Driver '%s' overridden by plugin %s.", ...)`).
 
 When `sr_plugin_unload(ctx, handle)` is called:
 - It first verifies none of `handle->slots` own live device instances via `driver_is_busy()`.

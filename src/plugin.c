@@ -17,6 +17,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Needed for realpath(). */
+/** @cond PRIVATE */
+#define _XOPEN_SOURCE 700
+/** @endcond */
 #include <config.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +83,7 @@ struct sr_plugin_driver_slot {
 	char *owned_name;
 	char *owned_longname;
 	char *manifest_longname;
+	GSList *old_longnames;
 	char *manifest_path;
 	char *library_path;
 	char *version;
@@ -421,17 +426,31 @@ static void slot_populate_lazy_callbacks(struct sr_plugin_driver_slot *slot)
 	slot->drv.dev_acquisition_stop = lazy_driver_acq_stop;
 }
 
+/**
+ * Replace a slot's long name. The previous string is kept until the slot is
+ * freed, since callers may have cached the driver's "longname" pointer.
+ */
+static void slot_set_longname(struct sr_plugin_driver_slot *slot,
+		const char *longname)
+{
+	if (g_strcmp0(slot->owned_longname, longname) != 0) {
+		if (slot->owned_longname)
+			slot->old_longnames = g_slist_prepend(
+					slot->old_longnames,
+					slot->owned_longname);
+		slot->owned_longname = g_strdup(longname);
+	}
+	slot->drv.longname = slot->owned_longname;
+}
+
 static void slot_revert_to_lazy(struct sr_plugin_driver_slot *slot,
 		int orig_prio)
 {
 	if (!slot)
 		return;
 
-	if (slot->manifest_longname) {
-		g_free(slot->owned_longname);
-		slot->owned_longname = g_strdup(slot->manifest_longname);
-		slot->drv.longname = slot->owned_longname;
-	}
+	if (slot->manifest_longname)
+		slot_set_longname(slot, slot->manifest_longname);
 	slot_populate_lazy_callbacks(slot);
 	slot->handle = NULL;
 	slot->real_drv = NULL;
@@ -576,11 +595,34 @@ static int find_registry_index_by_name(struct sr_context *ctx,
 	return -1;
 }
 
-static gboolean driver_is_busy(const struct sr_dev_driver *drv)
+/**
+ * Check whether a driver's runtime state was set up by another sr_context.
+ *
+ * Built-in drivers are static objects shared by all contexts in the process.
+ * Plugin slots are per-context, so they are never foreign.
+ */
+static gboolean driver_context_is_foreign(struct sr_context *ctx,
+		const struct sr_dev_driver *drv)
+{
+	const struct drv_context *drvc;
+
+	if (!drv->context || find_slot_by_drv(ctx, drv))
+		return FALSE;
+
+	/* All built-in drivers use struct drv_context, see std_init(). */
+	drvc = drv->context;
+
+	return drvc->sr_ctx != ctx;
+}
+
+static gboolean driver_is_busy(struct sr_context *ctx,
+		const struct sr_dev_driver *drv)
 {
 	if (!drv || sr_plugin_driver_is_lazy(drv))
 		return FALSE;
 	if (!drv->context || !drv->dev_list)
+		return FALSE;
+	if (driver_context_is_foreign(ctx, drv))
 		return FALSE;
 
 	/*
@@ -640,6 +682,7 @@ static void slot_free(struct sr_plugin_driver_slot *slot)
 	g_free(slot->owned_name);
 	g_free(slot->owned_longname);
 	g_free(slot->manifest_longname);
+	g_slist_free_full(slot->old_longnames, g_free);
 	g_free(slot->manifest_path);
 	g_free(slot->library_path);
 	g_free(slot->version);
@@ -734,10 +777,7 @@ static void slot_bind_real_driver(struct sr_plugin_driver_slot *slot,
 		const struct sr_dev_driver *real_drv,
 		const struct sr_driver_capabilities *real_caps)
 {
-	g_free(slot->owned_longname);
-	slot->owned_longname = g_strdup(real_drv->longname);
-
-	slot->drv.longname = slot->owned_longname;
+	slot_set_longname(slot, real_drv->longname);
 	slot->drv.api_version = real_drv->api_version;
 	slot->drv.init = real_drv->init;
 	slot->drv.cleanup = real_drv->cleanup;
@@ -764,14 +804,110 @@ static void slot_bind_real_driver(struct sr_plugin_driver_slot *slot,
 		handle->slots = g_list_append(handle->slots, slot);
 }
 
+/**
+ * Put a slot in front of the driver currently registered at index @a idx.
+ *
+ * The slot must already be a member of ctx->plugin_slots. An initialized
+ * driver is cleaned up first, and the slot gets initialized in its place.
+ * Upon errors the previous driver is restored.
+ */
+static int slot_override_registered(struct sr_context *ctx,
+		struct sr_plugin_driver_slot *slot, guint idx,
+		const char *origin_label)
+{
+	struct sr_dev_driver *existing_drv, *prev_shadowed_drv;
+	struct sr_plugin_driver_slot *existing_slot;
+	gboolean existing_was_init, prev_shadowed_was_init;
+	int prev_shadowed_prio, ret;
+
+	existing_drv = g_ptr_array_index(ctx->drivers, idx);
+	existing_slot = find_slot_by_drv(ctx, existing_drv);
+
+	if (driver_is_busy(ctx, existing_drv)) {
+		sr_err("Cannot override driver '%s': device instance(s) currently exist.",
+		       slot->drv.name);
+		return SR_ERR;
+	}
+
+	/* Clean up inactive state on the driver being shadowed. */
+	remove_synthesized_caps_for_driver(ctx, existing_drv);
+	existing_was_init = (!sr_plugin_driver_is_lazy(existing_drv) &&
+			     existing_drv->context != NULL &&
+			     !driver_context_is_foreign(ctx, existing_drv));
+	if (existing_was_init) {
+		if (existing_drv->cleanup)
+			existing_drv->cleanup(existing_drv);
+		existing_drv->context = NULL;
+	}
+
+	prev_shadowed_drv = slot->shadowed_drv;
+	prev_shadowed_prio = slot->shadowed_prio;
+	prev_shadowed_was_init = slot->shadowed_was_init;
+
+	slot->shadowed_drv = existing_drv;
+	slot->shadowed_prio = existing_slot ?
+		existing_slot->prio : SR_DRV_PRIO_BUILTIN;
+	slot->shadowed_was_init = existing_was_init;
+	slot->active_in_registry = TRUE;
+	if (existing_slot)
+		existing_slot->active_in_registry = FALSE;
+	g_ptr_array_index(ctx->drivers, idx) = &slot->drv;
+	sr_drivers_rebuild_list(ctx);
+
+	/*
+	 * Carry over the initialized state. For lazy proxies this loads the
+	 * library, which requires the slot to be registered at this point.
+	 */
+	if (existing_was_init && !slot->drv.context) {
+		ret = sr_driver_init(ctx, &slot->drv);
+		if (ret != SR_OK) {
+			slot->drv.context = NULL;
+			slot->shadowed_drv = prev_shadowed_drv;
+			slot->shadowed_prio = prev_shadowed_prio;
+			slot->shadowed_was_init = prev_shadowed_was_init;
+			slot->active_in_registry = FALSE;
+			if (existing_slot)
+				existing_slot->active_in_registry = TRUE;
+			g_ptr_array_index(ctx->drivers, idx) = existing_drv;
+			sr_drivers_rebuild_list(ctx);
+			(void)sr_driver_init(ctx, existing_drv);
+			return ret;
+		}
+	}
+
+	sr_info("Driver '%s' overridden by plugin %s.",
+		slot->drv.name, origin_label);
+
+	return SR_OK;
+}
+
+/** Bypass @a slot in the shadow chain, except for the link from @a skip. */
+static void slot_unlink_shadow(struct sr_context *ctx,
+		const struct sr_plugin_driver_slot *slot,
+		const struct sr_plugin_driver_slot *skip,
+		struct sr_dev_driver *shadowed_drv, int shadowed_prio,
+		gboolean shadowed_was_init)
+{
+	GList *l;
+	struct sr_plugin_driver_slot *other;
+
+	for (l = ctx->plugin_slots; l; l = l->next) {
+		other = l->data;
+		if (other == skip || other->shadowed_drv != &slot->drv)
+			continue;
+		other->shadowed_drv = shadowed_drv;
+		other->shadowed_prio = shadowed_prio;
+		other->shadowed_was_init = other->shadowed_was_init ||
+			shadowed_was_init;
+	}
+}
+
 static int register_slot_in_context(struct sr_context *ctx,
 		struct sr_plugin_driver_slot *slot, uint32_t flags,
 		const char *origin_label, gboolean *registered_out)
 {
 	int idx, existing_prio, ret;
-	struct sr_dev_driver *existing_drv;
 	struct sr_plugin_driver_slot *existing_slot;
-	gboolean existing_was_init;
 
 	if (registered_out)
 		*registered_out = FALSE;
@@ -787,8 +923,8 @@ static int register_slot_in_context(struct sr_context *ctx,
 		return SR_OK;
 	}
 
-	existing_drv = g_ptr_array_index(ctx->drivers, (guint)idx);
-	existing_slot = find_slot_by_drv(ctx, existing_drv);
+	existing_slot = find_slot_by_drv(ctx,
+			g_ptr_array_index(ctx->drivers, (guint)idx));
 	existing_prio = existing_slot ?
 		existing_slot->prio : SR_DRV_PRIO_BUILTIN;
 
@@ -804,44 +940,16 @@ static int register_slot_in_context(struct sr_context *ctx,
 		return SR_OK;
 	}
 
-	if (driver_is_busy(existing_drv)) {
-		sr_err("Cannot override driver '%s': device instance(s) currently exist.",
-		       slot->drv.name);
-		return SR_ERR;
-	}
-
-	/* Clean up inactive state on the driver being shadowed. */
-	remove_synthesized_caps_for_driver(ctx, existing_drv);
-	existing_was_init = (!sr_plugin_driver_is_lazy(existing_drv) &&
-			     existing_drv->context != NULL);
-	if (existing_was_init) {
-		if (existing_drv->cleanup)
-			existing_drv->cleanup(existing_drv);
-		existing_drv->context = NULL;
-	}
-
-	if (existing_was_init && !slot->is_lazy) {
-		ret = sr_driver_init(ctx, &slot->drv);
-		if (ret != SR_OK) {
-			(void)sr_driver_init(ctx, existing_drv);
-			return ret;
-		}
-	}
-
-	if (existing_slot)
-		existing_slot->active_in_registry = FALSE;
-
-	slot->shadowed_drv = existing_drv;
-	slot->shadowed_prio = existing_prio;
-	slot->shadowed_was_init = existing_was_init;
-	slot->active_in_registry = TRUE;
-
 	ctx->plugin_slots = g_list_append(ctx->plugin_slots, slot);
-	g_ptr_array_index(ctx->drivers, (guint)idx) = &slot->drv;
-	sr_drivers_rebuild_list(ctx);
-
-	sr_info("Driver '%s' overridden by plugin %s.",
-		slot->drv.name, origin_label);
+	ret = slot_override_registered(ctx, slot, (guint)idx, origin_label);
+	if (ret != SR_OK) {
+		ctx->plugin_slots = g_list_remove(ctx->plugin_slots, slot);
+		/* A lazy proxy may have been bound to its library meanwhile. */
+		if (slot->handle)
+			slot->handle->slots = g_list_remove(
+					slot->handle->slots, slot);
+		return ret;
+	}
 	if (registered_out)
 		*registered_out = TRUE;
 
@@ -1050,6 +1158,129 @@ static void release_loaded_module(struct sr_loaded_module *mod)
 	G_UNLOCK(loaded_modules_lock);
 }
 
+/**
+ * Create and register a slot for one driver of a loaded library.
+ *
+ * It's not an error when the driver gets skipped because of its priority, in
+ * that case @a registered_out is set to FALSE.
+ */
+static int handle_register_driver(struct sr_context *ctx,
+		struct sr_plugin_handle *handle, size_t drv_idx,
+		uint32_t flags, int prio, gboolean *registered_out)
+{
+	const struct sr_dev_driver *real_drv;
+	struct sr_plugin_driver_slot *slot;
+	int ret;
+
+	real_drv = handle->desc->drivers[drv_idx];
+
+	slot = g_malloc0(sizeof(*slot));
+	slot->ctx = ctx;
+	slot->owned_name = g_strdup(real_drv->name);
+	slot->drv.name = slot->owned_name;
+	slot->library_path = g_strdup(handle->filepath);
+	slot->load_flags = flags;
+	slot->prio = prio;
+	slot_bind_real_driver(slot, handle, real_drv,
+			handle->desc->capabilities ?
+			handle->desc->capabilities[drv_idx] : NULL);
+
+	ret = register_slot_in_context(ctx, slot, flags, handle->filepath,
+			registered_out);
+	if (ret != SR_OK || !*registered_out) {
+		handle->slots = g_list_remove(handle->slots, slot);
+		slot_free(slot);
+	}
+
+	return ret;
+}
+
+static gboolean handle_has_driver(const struct sr_plugin_handle *handle,
+		const char *name)
+{
+	GList *l;
+	struct sr_plugin_driver_slot *slot;
+
+	for (l = handle->slots; l; l = l->next) {
+		slot = l->data;
+		if (strcmp(slot->drv.name, name) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/**
+ * Check that an explicit load of a library won't have to override drivers
+ * which are in use, so that either all or none of its drivers get activated.
+ */
+static int check_overrides_possible(struct sr_context *ctx,
+		const struct sr_plugin_descriptor *desc,
+		const struct sr_plugin_handle *handle)
+{
+	size_t i;
+	int idx;
+	struct sr_dev_driver *drv;
+	struct sr_plugin_driver_slot *slot;
+
+	for (i = 0; i < desc->num_drivers; i++) {
+		idx = find_registry_index_by_name(ctx, desc->drivers[i]->name);
+		if (idx < 0)
+			continue;
+		drv = g_ptr_array_index(ctx->drivers, (guint)idx);
+		slot = find_slot_by_drv(ctx, drv);
+		if (slot && slot->handle && slot->handle == handle)
+			continue;
+		if (driver_is_busy(ctx, drv)) {
+			sr_err("Cannot override driver '%s': device instance(s) currently exist.",
+			       drv->name);
+			return SR_ERR;
+		}
+	}
+
+	return SR_OK;
+}
+
+/**
+ * Activate those drivers of an explicitly loaded library which are shadowed
+ * by drivers from elsewhere.
+ */
+static int handle_promote_shadowed(struct sr_context *ctx,
+		struct sr_plugin_handle *handle)
+{
+	GList *l;
+	struct sr_plugin_driver_slot *slot, *active;
+	struct sr_dev_driver *below_drv;
+	gboolean below_was_init;
+	int idx, below_prio, ret;
+
+	for (l = handle->slots; l; l = l->next) {
+		slot = l->data;
+		if (slot->active_in_registry)
+			continue;
+		idx = find_registry_index_by_name(ctx, slot->drv.name);
+		if (idx < 0)
+			continue;
+		active = find_slot_by_drv(ctx,
+				g_ptr_array_index(ctx->drivers, (guint)idx));
+		if (active && active->handle == handle)
+			continue;
+
+		below_drv = slot->shadowed_drv;
+		below_prio = slot->shadowed_prio;
+		below_was_init = slot->shadowed_was_init;
+		ret = slot_override_registered(ctx, slot, (guint)idx,
+				handle->filepath);
+		if (ret != SR_OK)
+			return ret;
+		/* Close the gap at the slot's former place in the chain. */
+		slot_unlink_shadow(ctx, slot, slot, below_drv, below_prio,
+				below_was_init);
+	}
+
+	return SR_OK;
+}
+
 static int plugin_load_file_internal(struct sr_context *ctx,
 		const char *filepath, uint32_t flags, int prio,
 		struct sr_plugin_handle **handle_out)
@@ -1068,7 +1299,7 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 	size_t i;
 	guint u;
 	int idx, ret;
-	gboolean registered, any_registered;
+	gboolean registered, any_registered, upgraded;
 
 	if (!ctx || !filepath || !*filepath)
 		return SR_ERR_ARG;
@@ -1079,6 +1310,12 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 	}
 
 	canon_path = canonicalize_path(filepath);
+	/* Don't let the dynamic linker search for bare names elsewhere. */
+	if (!g_file_test(canon_path, G_FILE_TEST_IS_REGULAR)) {
+		sr_err("Plugin file '%s' not found.", filepath);
+		g_free(canon_path);
+		return SR_ERR;
+	}
 	existing_handle = find_loaded_handle_by_path(ctx, canon_path);
 	if (existing_handle) {
 		desc = existing_handle->desc;
@@ -1088,9 +1325,8 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 				real_drv = desc->drivers[i];
 				real_caps = desc->capabilities ?
 					desc->capabilities[i] : NULL;
-				existing_slot = find_lazy_slot_for_library(ctx,
-						real_drv->name, canon_path);
-				if (existing_slot)
+				while ((existing_slot = find_lazy_slot_for_library(
+						ctx, real_drv->name, canon_path)))
 					slot_bind_real_driver(existing_slot,
 							existing_handle,
 							real_drv, real_caps);
@@ -1121,13 +1357,40 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 				}
 			}
 		} else {
+			if (prio >= SR_DRV_PRIO_EXPLICIT) {
+				ret = check_overrides_possible(ctx, desc,
+						existing_handle);
+				if (ret != SR_OK) {
+					g_free(canon_path);
+					return ret;
+				}
+			}
 			for (l = existing_handle->slots; l; l = l->next) {
 				slot = l->data;
 				if (prio > slot->prio)
 					slot->prio = prio;
 			}
 		}
+
+		ret = SR_OK;
+		/* Add drivers which were skipped when the library got loaded. */
+		for (i = 0; ret == SR_OK && i < desc->num_drivers; i++) {
+			if (handle_has_driver(existing_handle,
+					desc->drivers[i]->name))
+				continue;
+			ret = handle_register_driver(ctx, existing_handle, i,
+					flags, prio, &registered);
+			/* Don't fail implicit loads of other drivers. */
+			if (prio < SR_DRV_PRIO_EXPLICIT)
+				ret = SR_OK;
+		}
+		if (ret == SR_OK && prio >= SR_DRV_PRIO_EXPLICIT &&
+		    !(flags & SR_PLUGIN_LOAD_NO_OVERRIDE))
+			ret = handle_promote_shadowed(ctx, existing_handle);
+
 		g_free(canon_path);
+		if (ret != SR_OK)
+			return ret;
 		if (handle_out)
 			*handle_out = existing_handle;
 		return SR_OK;
@@ -1140,6 +1403,16 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 		return (ret != SR_OK) ? ret : SR_ERR;
 	}
 	desc = loaded_mod->desc;
+
+	if (prio >= SR_DRV_PRIO_EXPLICIT &&
+	    !(flags & SR_PLUGIN_LOAD_NO_OVERRIDE)) {
+		ret = check_overrides_possible(ctx, desc, NULL);
+		if (ret != SR_OK) {
+			release_loaded_module(loaded_mod);
+			g_free(canon_path);
+			return ret;
+		}
+	}
 
 	handle = g_malloc0(sizeof(*handle));
 	handle->ctx = ctx;
@@ -1160,9 +1433,9 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 		 * path, upgrade that slot in-place so all previously returned
 		 * sr_dev_driver pointers stay valid.
 		 */
-		existing_slot = find_lazy_slot_for_library(ctx,
-				real_drv->name, canon_path);
-		if (existing_slot) {
+		upgraded = FALSE;
+		while ((existing_slot = find_lazy_slot_for_library(ctx,
+				real_drv->name, canon_path))) {
 			rec.slot = existing_slot;
 			rec.orig_prio = existing_slot->prio;
 			g_array_append_val(upgraded_lazy, rec);
@@ -1172,25 +1445,16 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 			if (!(flags & SR_PLUGIN_LOAD_NO_OVERRIDE) &&
 			    prio > existing_slot->prio)
 				existing_slot->prio = prio;
+			upgraded = TRUE;
+		}
+		if (upgraded) {
 			any_registered = TRUE;
 			continue;
 		}
 
-		slot = g_malloc0(sizeof(*slot));
-		slot->ctx = ctx;
-		slot->owned_name = g_strdup(real_drv->name);
-		slot->drv.name = slot->owned_name;
-		slot->library_path = g_strdup(canon_path);
-		slot->load_flags = flags;
-		slot->prio = prio;
-		slot_bind_real_driver(slot, handle, real_drv, real_caps);
-
-		registered = FALSE;
-		ret = register_slot_in_context(ctx, slot, flags,
-				canon_path, &registered);
+		ret = handle_register_driver(ctx, handle, i, flags, prio,
+				&registered);
 		if (ret != SR_OK) {
-			handle->slots = g_list_remove(handle->slots, slot);
-			slot_free(slot);
 			/*
 			 * Revert any pre-existing lazy manifest slots back to
 			 * their lazy proxy state rather than deleting them.
@@ -1215,12 +1479,8 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 			g_free(handle);
 			return ret;
 		}
-		if (!registered) {
-			handle->slots = g_list_remove(handle->slots, slot);
-			slot_free(slot);
-		} else {
+		if (registered)
 			any_registered = TRUE;
-		}
 	}
 	g_array_free(upgraded_lazy, TRUE);
 
@@ -1234,6 +1494,15 @@ static int plugin_load_file_internal(struct sr_context *ctx,
 	}
 
 	ctx->plugin_handles = g_list_append(ctx->plugin_handles, handle);
+
+	if (prio >= SR_DRV_PRIO_EXPLICIT &&
+	    !(flags & SR_PLUGIN_LOAD_NO_OVERRIDE)) {
+		/* The library remains loaded should a driver's init() fail. */
+		ret = handle_promote_shadowed(ctx, handle);
+		if (ret != SR_OK)
+			return ret;
+	}
+
 	if (handle_out)
 		*handle_out = handle;
 
@@ -1278,6 +1547,34 @@ static uint32_t parse_device_class_token(const char *tok)
 	}
 
 	return 0;
+}
+
+/**
+ * Get an optional string list from a manifest's [Driver] group.
+ *
+ * @return The list (free with g_strfreev()), or NULL if the key is absent or
+ *         its value is malformed. The latter gets logged.
+ */
+static char **manifest_get_list(GKeyFile *kf, const char *key,
+		const char *manifest_path)
+{
+	GError *err;
+	char **tokens;
+
+	if (!g_key_file_has_key(kf, "Driver", key, NULL))
+		return NULL;
+
+	err = NULL;
+	tokens = g_key_file_get_string_list(kf, "Driver", key, NULL, &err);
+	if (err) {
+		sr_warn("Ignoring malformed %s in '%s' (literal backslashes must be doubled): %s.",
+			key, manifest_path, err->message);
+		g_error_free(err);
+		g_strfreev(tokens);
+		return NULL;
+	}
+
+	return tokens;
 }
 
 static uint32_t parse_transport_tokens(char **tokens)
@@ -1501,30 +1798,31 @@ static int register_manifest_file(struct sr_context *ctx,
 	slot->drv.longname = slot->owned_longname;
 	slot_populate_lazy_callbacks(slot);
 
-	tokens = g_key_file_get_string_list(kf, "Driver", "Transports",
-			NULL, NULL);
+	tokens = manifest_get_list(kf, "Transports", manifest_path);
 	if (tokens) {
 		slot->transport_flags = parse_transport_tokens(tokens);
 		g_strfreev(tokens);
 	}
 
-	tokens = g_key_file_get_string_list(kf, "Driver", "Features",
-			NULL, NULL);
+	tokens = manifest_get_list(kf, "Features", manifest_path);
 	if (tokens) {
 		slot->feature_flags = parse_feature_tokens(tokens);
 		g_strfreev(tokens);
 	}
 
-	tokens = g_key_file_get_string_list(kf, "Driver", "Classes",
-			NULL, NULL);
+	tokens = manifest_get_list(kf, "Classes", manifest_path);
 	if (tokens) {
 		slot->manifest_classes = g_array_new(FALSE, FALSE,
 				sizeof(uint32_t));
 		for (p = tokens; *p; p++) {
-			key_id = parse_device_class_token(g_strstrip(*p));
+			g_strstrip(*p);
+			key_id = parse_device_class_token(*p);
 			if (key_id != 0)
 				g_array_append_val(slot->manifest_classes,
 						key_id);
+			else if (**p)
+				sr_warn("Ignoring unknown Classes entry '%s' in '%s'.",
+					*p, manifest_path);
 		}
 		g_strfreev(tokens);
 	}
@@ -1532,8 +1830,7 @@ static int register_manifest_file(struct sr_context *ctx,
 	if (g_key_file_has_key(kf, "Driver", "ScanOptions", NULL)) {
 		slot->manifest_scan_opts = g_array_new(FALSE, FALSE,
 				sizeof(uint32_t));
-		tokens = g_key_file_get_string_list(kf, "Driver",
-				"ScanOptions", NULL, NULL);
+		tokens = manifest_get_list(kf, "ScanOptions", manifest_path);
 		if (tokens) {
 			for (p = tokens; *p; p++) {
 				tok = g_strstrip(*p);
@@ -1545,14 +1842,16 @@ static int register_manifest_file(struct sr_context *ctx,
 					g_array_append_val(
 						slot->manifest_scan_opts,
 						key_id);
+				} else {
+					sr_warn("Ignoring unknown ScanOptions entry '%s' in '%s'.",
+						tok, manifest_path);
 				}
 			}
 			g_strfreev(tokens);
 		}
 	}
 
-	tokens = g_key_file_get_string_list(kf, "Driver", "USBMatches",
-			NULL, NULL);
+	tokens = manifest_get_list(kf, "USBMatches", manifest_path);
 	if (tokens) {
 		if (!slot->manifest_hw_matches)
 			slot->manifest_hw_matches = g_array_new(FALSE, FALSE,
@@ -1576,8 +1875,7 @@ static int register_manifest_file(struct sr_context *ctx,
 		g_strfreev(tokens);
 	}
 
-	tokens = g_key_file_get_string_list(kf, "Driver", "SCPIMatches",
-			NULL, NULL);
+	tokens = manifest_get_list(kf, "SCPIMatches", manifest_path);
 	if (tokens) {
 		if (!slot->manifest_hw_matches)
 			slot->manifest_hw_matches = g_array_new(FALSE, FALSE,
@@ -1668,11 +1966,14 @@ static size_t scan_plugin_directory(struct sr_context *ctx,
 			handle = NULL;
 			if (plugin_load_file_internal(ctx, canon_lib,
 					SR_PLUGIN_LOAD_DEFAULT, prio,
-					&handle) == SR_OK && handle)
-				count++;
-			else
+					&handle) != SR_OK)
 				sr_warn("Skipping non-plugin or invalid shared library '%s'.",
 					full_path);
+			else if (handle)
+				count++;
+			else
+				sr_dbg("Skipping '%s', its drivers are already provided with higher precedence.",
+				       full_path);
 		}
 		g_free(canon_lib);
 		g_free(full_path);
@@ -1783,6 +2084,7 @@ SR_PRIV void sr_plugins_cleanup(struct sr_context *ctx)
 		if (slot->shadowed_drv &&
 		    !find_slot_by_drv(ctx, slot->shadowed_drv) &&
 		    slot->shadowed_drv->context &&
+		    !driver_context_is_foreign(ctx, slot->shadowed_drv) &&
 		    slot->shadowed_drv->cleanup) {
 			slot->shadowed_drv->cleanup(slot->shadowed_drv);
 			slot->shadowed_drv->context = NULL;
@@ -1923,6 +2225,11 @@ SR_API int sr_plugin_discover_all(struct sr_context *ctx, size_t *num_loaded)
  * @param flags Bitmask of enum sr_plugin_load_flags.
  * @param[out] handle_out Optional output pointer receiving the plugin handle.
  *
+ * Loading a file which is already loaded returns the existing handle, and
+ * makes its drivers take precedence again unless SR_PLUGIN_LOAD_NO_OVERRIDE
+ * is set. Loads are not counted: a single sr_plugin_unload() call unloads the
+ * plugin and invalidates the handle.
+ *
  * @retval SR_OK Success.
  * @retval SR_ERR_ARG Invalid arguments.
  * @retval SR_ERR Failed to open, validate, or register the plugin.
@@ -1959,25 +2266,28 @@ SR_API int sr_plugin_load_file(struct sr_context *ctx,
 SR_API int sr_plugin_unload(struct sr_context *ctx,
 		struct sr_plugin_handle *handle)
 {
-	GList *l, *m;
+	GList *l;
+	GSList *lazy_reinit, *r;
 	struct sr_plugin_driver_slot *slot, *other;
 	gboolean was_init;
 	guint i;
 
-	if (!ctx || !handle || handle->ctx != ctx)
+	if (!ctx || !handle)
 		return SR_ERR_ARG;
+	/* Must not access *handle before knowing that it's still valid. */
 	if (!g_list_find(ctx->plugin_handles, handle))
 		return SR_ERR_ARG;
 
 	for (l = handle->slots; l; l = l->next) {
 		slot = l->data;
-		if (driver_is_busy(&slot->drv)) {
+		if (driver_is_busy(ctx, &slot->drv)) {
 			sr_err("Cannot unload plugin '%s': driver '%s' has live device instance(s).",
 			       handle->filepath, slot->drv.name);
 			return SR_ERR;
 		}
 	}
 
+	lazy_reinit = NULL;
 	for (l = handle->slots; l; l = l->next) {
 		slot = l->data;
 		was_init = (!slot->is_lazy && slot->drv.context != NULL) ||
@@ -1998,7 +2308,11 @@ SR_API int sr_plugin_unload(struct sr_context *ctx,
 						if (other)
 							other->active_in_registry = TRUE;
 						if (was_init &&
-						    !sr_plugin_driver_is_lazy(slot->shadowed_drv) &&
+						    sr_plugin_driver_is_lazy(slot->shadowed_drv))
+							lazy_reinit = g_slist_append(
+								lazy_reinit,
+								slot->shadowed_drv);
+						else if (was_init &&
 						    !slot->shadowed_drv->context)
 							(void)sr_driver_init(ctx,
 								slot->shadowed_drv);
@@ -2010,16 +2324,10 @@ SR_API int sr_plugin_unload(struct sr_context *ctx,
 			}
 		} else {
 			/* Relink any higher-priority slot that shadowed this slot. */
-			for (m = ctx->plugin_slots; m; m = m->next) {
-				other = m->data;
-				if (other->shadowed_drv == &slot->drv) {
-					other->shadowed_drv = slot->shadowed_drv;
-					other->shadowed_prio = slot->shadowed_prio;
-					other->shadowed_was_init =
-						other->shadowed_was_init ||
-						slot->shadowed_was_init;
-				}
-			}
+			slot_unlink_shadow(ctx, slot, NULL,
+					slot->shadowed_drv,
+					slot->shadowed_prio,
+					slot->shadowed_was_init);
 		}
 
 		remove_synthesized_caps_for_driver(ctx, &slot->drv);
@@ -2035,6 +2343,11 @@ SR_API int sr_plugin_unload(struct sr_context *ctx,
 	g_list_free(handle->slots);
 	g_free(handle->filepath);
 	g_free(handle);
+
+	/* This loads libraries, so it has to wait until the unload is done. */
+	for (r = lazy_reinit; r; r = r->next)
+		(void)sr_driver_init(ctx, r->data);
+	g_slist_free(lazy_reinit);
 
 	return SR_OK;
 }
@@ -2188,7 +2501,9 @@ SR_API int sr_driver_resolve(struct sr_context *ctx,
 	*driver_out = NULL;
 
 	if (is_explicit_path_spec(driver_spec)) {
-		hash = strchr(driver_spec, '#');
+		/* Paths may contain '#', too. Prefer the literal file name. */
+		hash = g_file_test(driver_spec, G_FILE_TEST_IS_REGULAR) ?
+			NULL : strrchr(driver_spec, '#');
 		if (hash) {
 			path_part = g_strndup(driver_spec,
 					(gsize)(hash - driver_spec));
@@ -2213,10 +2528,14 @@ SR_API int sr_driver_resolve(struct sr_context *ctx,
 			slot = l->data;
 			if (!sub_id || !*sub_id ||
 			    strcmp(slot->drv.name, sub_id) == 0) {
-				*driver_out = &slot->drv;
-				return SR_OK;
+				if (!*driver_out || slot->active_in_registry)
+					*driver_out = &slot->drv;
+				if (slot->active_in_registry)
+					break;
 			}
 		}
+		if (*driver_out)
+			return SR_OK;
 
 		sr_err("Plugin '%s' does not contain subdriver '%s'.",
 		       driver_spec, sub_id ? sub_id : "");

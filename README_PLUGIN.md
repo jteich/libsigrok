@@ -515,7 +515,7 @@ List values use `;` as separator (`GKeyFile` string lists):
   - `Transports`: `serial`, `usb`, `hid`, `scpi`, `tcp`, `modbus`, `bt` (or `bluetooth`).
   - `Features`: `continuous`, `frame-limit`, `hw-trigger`, `sw-trigger`, `firmware-req`, `hotplug`.
   - `USBMatches`: Hex `VID:PID` pairs (e.g. `3195:f190`), queried without `dlopen()` by `sr_drivers_find_by_usb()` and `sr_drivers_scan_usb()`.
-  - `SCPIMatches`: Case-insensitive PCRE regex patterns (anchor prefixes with `^`, e.g. `^ACME,SCOPE-8,`) matched against `*IDN?` responses by `sr_drivers_find_by_scpi_idn()`.
+  - `SCPIMatches`: Case-insensitive PCRE regex patterns (anchor prefixes with `^`, e.g. `^ACME,SCOPE-8,`) matched against `*IDN?` responses by `sr_drivers_find_by_scpi_idn()`. `GKeyFile` processes backslash escapes, so double every backslash of the regex: write `^ACME,DS\\d+` to match `^ACME,DS\d+`.
 
 ---
 
@@ -556,7 +556,7 @@ install(FILES acme-scope.manifest DESTINATION "${SR_PLUGIN_DIR}")
 ### Plugin Search Paths & Precedence
 `libsigrok` searches plugin locations in highest-to-lowest precedence order (higher-priority plugins override built-in or lower-priority drivers of the same name by default):
 
-1. Explicit file path passed to `sr_plugin_load_file()` / `sr_driver_resolve()` (including `/path/to/bundle.so#subdriver-name` for multi-driver bundles)
+1. Explicit file path passed to `sr_plugin_load_file()` / `sr_driver_resolve()` (including `/path/to/bundle.so#subdriver-name` for multi-driver bundles). This also re-activates the drivers of a plugin that is already loaded but overridden
 2. Programmatic directories added via `sr_plugin_add_search_path()`
 3. `$SIGROK_DRIVER_PATH` (`:`-separated on Unix, `;`-separated on Windows)
 4. User data directory: `$XDG_DATA_HOME/libsigrok/drivers/1/` (typically `~/.local/share/libsigrok/drivers/1/`)

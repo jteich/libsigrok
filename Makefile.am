@@ -876,6 +876,10 @@ EXTRA_DIST = \
 if HAVE_CHECK
 TESTS = tests/main
 check_PROGRAMS = ${TESTS}
+check_LTLIBRARIES = \
+	tests/plugin_a.la \
+	tests/plugin_b.la \
+	tests/plugin_bundle.la
 endif
 
 tests_main_SOURCES = \
@@ -895,9 +899,32 @@ tests_main_SOURCES = \
 	tests/device.c \
 	tests/trigger.c \
 	tests/analog.c \
-	tests/conv.c
+	tests/conv.c \
+	tests/plugin.c
 
+tests_main_CPPFLAGS = $(AM_CPPFLAGS) \
+	-DTEST_PLUGIN_DIR='"$(abs_top_builddir)/tests/.libs"'
 tests_main_LDADD = libsigrok.la $(SR_EXTRA_LIBS) $(TESTS_LIBS)
+
+# Driver plugins which get loaded by tests/plugin.c. The -rpath option makes
+# libtool build shared modules although they never get installed.
+test_plugin_ldflags = -module -avoid-version -no-undefined -rpath /nowhere
+
+tests_plugin_a_la_SOURCES = tests/plugin_module.c
+tests_plugin_a_la_CPPFLAGS = $(AM_CPPFLAGS) -DTEST_LONGNAME='"Plugin A"'
+tests_plugin_a_la_LDFLAGS = $(test_plugin_ldflags)
+tests_plugin_a_la_LIBADD = $(SR_EXTRA_LIBS) $(LIBSIGROK_LIBS)
+
+tests_plugin_b_la_SOURCES = tests/plugin_module.c
+tests_plugin_b_la_CPPFLAGS = $(AM_CPPFLAGS) -DTEST_LONGNAME='"Plugin B"'
+tests_plugin_b_la_LDFLAGS = $(test_plugin_ldflags)
+tests_plugin_b_la_LIBADD = $(SR_EXTRA_LIBS) $(LIBSIGROK_LIBS)
+
+tests_plugin_bundle_la_SOURCES = tests/plugin_module.c
+tests_plugin_bundle_la_CPPFLAGS = $(AM_CPPFLAGS) -DTEST_LONGNAME='"Bundle"' \
+	-DTEST_BUNDLE
+tests_plugin_bundle_la_LDFLAGS = $(test_plugin_ldflags)
+tests_plugin_bundle_la_LIBADD = $(SR_EXTRA_LIBS) $(LIBSIGROK_LIBS)
 
 BUILD_EXTRA =
 INSTALL_EXTRA =
