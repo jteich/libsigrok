@@ -36,42 +36,6 @@ SR_PRIV extern const struct sr_dev_driver *sr_driver_list__start[];
 SR_PRIV extern const struct sr_dev_driver *sr_driver_list__stop[];
 
 /**
- * Rebuild the NULL-terminated ctx->driver_list snapshot from ctx->drivers.
- *
- * Previous snapshots are retained in ctx->old_driver_lists until sr_exit()
- * so callers holding an earlier sr_driver_list() pointer never see freed
- * memory if plugins are loaded or unloaded mid-context.
- *
- * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
- *
- * @private
- */
-SR_PRIV void sr_drivers_rebuild_list(struct sr_context *ctx)
-{
-	struct sr_dev_driver **list;
-	guint i;
-
-	if (!ctx || !ctx->drivers)
-		return;
-
-	list = g_new0(struct sr_dev_driver *, ctx->drivers->len + 1);
-	for (i = 0; i < ctx->drivers->len; i++)
-		list[i] = g_ptr_array_index(ctx->drivers, i);
-
-	if (ctx->driver_list) {
-		if (ctx->driver_list_exposed)
-			ctx->old_driver_lists = g_slist_prepend(
-					ctx->old_driver_lists,
-					ctx->driver_list);
-		else
-			g_free(ctx->driver_list);
-	}
-
-	ctx->driver_list = list;
-	ctx->driver_list_exposed = FALSE;
-}
-
-/**
  * Initialize the driver list in a fresh libsigrok context.
  *
  * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
@@ -91,29 +55,4 @@ SR_API void sr_drivers_init(struct sr_context *ctx)
 		g_ptr_array_add(ctx->drivers, (gpointer)*drivers);
 #endif
 	sr_drivers_rebuild_list(ctx);
-}
-
-/**
- * Free the driver registry arrays in a libsigrok context.
- *
- * @param ctx Pointer to a libsigrok context struct. Must not be NULL.
- *
- * @private
- */
-SR_PRIV void sr_drivers_cleanup(struct sr_context *ctx)
-{
-	if (!ctx)
-		return;
-
-	g_free(ctx->driver_list);
-	ctx->driver_list = NULL;
-	ctx->driver_list_exposed = FALSE;
-
-	g_slist_free_full(ctx->old_driver_lists, g_free);
-	ctx->old_driver_lists = NULL;
-
-	if (ctx->drivers) {
-		g_ptr_array_free(ctx->drivers, TRUE);
-		ctx->drivers = NULL;
-	}
 }
